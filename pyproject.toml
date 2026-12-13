@@ -17,7 +17,7 @@ authors = [
 ]
 requires-python = ">=3.14.2"
 dependencies = [
-    "homeassistant>=2026.11.3",
+    "homeassistant>=2026.12.2",
     "voluptuous",
     "pyyaml>=6.0.0",
     "jsonschema",
@@ -31,13 +31,13 @@ ha-cli = "tools.ha_cli:main"
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "mypy>=2.4.1",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
-    "types-PyYAML>=6.0.12.20261122",
+    "types-PyYAML>=6.0.12.20261206",
     "types-requests>=2.33.0.20261030",
 ]
 
@@ -147,15 +147,8 @@ exclude_lines = [
 [tool.uv]
 # Force patched versions over transitive pins to resolve Dependabot alerts
 override-dependencies = [
-    "anyio>=4.16.0",
-    "certifi>=2026.11.20",
-    "filelock>=4.3.1",
-    "idna>=3.20",
-    "multidict>=6.9.1",
-    "urllib3>=2.8.0",
-    "uv>=0.13.9",
-    "virtualenv>=21.15.13",
-    "zeroconf>=0.154.0",
+    "uv>=0.13.15",
+    "zeroconf>=0.154.1",
 ]
 
 [tool.codespell]
