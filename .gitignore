@@ -97,6 +97,9 @@ graphify-out/
 # Working docs (local planning/notes, not committed)
 working-docs/
 
+# Local Claude Code files
+.claude/
+
 # Documentation builds
 docs/_build/
 
