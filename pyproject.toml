@@ -17,7 +17,7 @@ authors = [
 ]
 requires-python = ">=3.14.2"
 dependencies = [
-    "homeassistant>=2026.12.2",
+    "homeassistant>=2026.12.3",
     "voluptuous",
     "pyyaml>=6.0.0",
     "jsonschema",
@@ -31,13 +31,13 @@ ha-cli = "tools.ha_cli:main"
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.7",
-    "mypy>=2.4.1",
+    "ruff==0.17.8",
+    "mypy>=2.5.0",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
-    "types-PyYAML>=6.0.12.20261206",
+    "types-PyYAML>=6.0.12.20261223",
     "types-requests>=2.33.0.20261030",
 ]
 
@@ -149,6 +149,9 @@ exclude_lines = [
 override-dependencies = [
     "uv>=0.13.15",
     "zeroconf>=0.154.1",
+    # orjson 3.13.0 has unfixed security flaws. Home Assistant also installs
+    # meteorjson, a fixed fork that answers `import orjson`, so never install it.
+    "orjson; python_version < '3'",
 ]
 # Same versions as homeassistant/components/bluetooth/manifest.json, so that
 # check_config does not replace them. Update with every Home Assistant upgrade.
