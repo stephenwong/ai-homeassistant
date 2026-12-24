@@ -2,10 +2,11 @@
 """Home Assistant Configuration Reload Tool.
 
 Calls the Home Assistant API to reload configuration after config files
-have been pushed to the instance. Uses git to detect which files changed
-and calls only the relevant reload services.
+have been pushed to the instance. Git decides which reload services to call.
+The config/ folder is git-ignored, so this is normally a full YAML reload.
 """
 
+import argparse
 import functools
 import subprocess
 import sys
@@ -14,7 +15,12 @@ from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from tools.common import HARequestError, MissingTokenError, get_env_int
+from tools.common import (
+    HARequestError,
+    MissingTokenError,
+    get_env_int,
+    hide_quoted_yaml,
+)
 from tools.ha.client import HAClient
 
 _REPO_ROOT = Path(__file__).parent.parent
@@ -164,7 +170,8 @@ def _resolve_reload_services(
                 "WARN: Could not detect config changes with git; "
                 "reloading all domains to be safe"
                 if detected_services is None
-                else "WARN: No config changes detected; reloading all domains"
+                else "Git reports no changed files (config/ is git-ignored); "
+                "reloading all YAML config"
             )
             print(msg, file=sys.stderr)
         return tuple(sorted(ALL_SERVICES))
@@ -185,7 +192,11 @@ def reload_service(client: HAClient, service: str) -> tuple[str, bool, str | Non
         response = client.post(path, json={})
         if 200 <= response.status_code < 300:
             return (service, True, None)
-        detail = response.text[:200] if response.text else ""
+        try:
+            detail = str(response.json()["message"])
+        except ValueError, KeyError, TypeError:
+            detail = response.text
+        detail = hide_quoted_yaml(detail)[:1000]
         return (service, False, f"HTTP {response.status_code}: {detail}")
     except HARequestError as e:
         return (service, False, str(e))
@@ -247,9 +258,8 @@ def _render_reload_results(
             if not summary:
                 print(f"  OK {label} reloaded", file=sys.stderr)
         else:
-            suffix = f" ({error[:80]})" if error else ""
-            if not summary:
-                print(f"  FAIL {label} failed to reload{suffix}", file=sys.stderr)
+            suffix = f" ({error})" if error else ""
+            print(f"  FAIL {label} failed to reload{suffix}", file=sys.stderr)
             all_ok = False
 
     if summary:
@@ -324,4 +334,5 @@ def reload_config(summary: bool = False) -> bool:
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     raise SystemExit(0 if reload_config() else 1)

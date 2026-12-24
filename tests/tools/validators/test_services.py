@@ -12,7 +12,6 @@ from tests.helpers import (
 from tools.common import HARequestError
 from tools.validators.services import (
     ServiceValidator,
-    _device_action_service,
     _normalize_service_catalog,
     main,
 )
@@ -38,88 +37,14 @@ class TestFileDeps:
         assert v.file_deps() == []
 
 
-class TestM10aDeviceActions:
-    """M10a: HA device-action steps (device_id + domain + type) must be
-    synthesised as `<domain>.<type>` for service validation."""
-
-    def test_device_action_step_extracted_as_synthetic_service(self):
-        found: list[tuple[str, str]] = []
-        step = {
-            "device_id": "abc-123",
-            "domain": "light",
-            "entity_id": "light.kitchen",
-            "type": "turn_on",
-        }
-        ServiceValidator._extract_services(step, "automations.yaml", found)
-        assert any(svc == "light.turn_on" for svc, _ in found)
-
-    def test_device_action_without_domain_not_extracted(self):
-        """Missing domain or type means it's not a valid device action."""
-        found: list[tuple[str, str]] = []
-        step = {"device_id": "abc-123", "type": "turn_on"}  # no domain
-        ServiceValidator._extract_services(step, "automations.yaml", found)
-        assert not any(svc == "turn_on" for svc, _ in found)
-
-    def test_device_condition_is_not_extracted_as_service(self):
-        found: list[tuple[str, str]] = []
-        step = {
-            "condition": "device",
-            "device_id": "abc-123",
-            "domain": "light",
-            "type": "is_on",
-        }
-        ServiceValidator._extract_services(step, "automations.yaml", found)
-        assert found == []
-
-    def test_legacy_platform_device_trigger_is_not_extracted(self):
-        found: list[tuple[str, str]] = []
-        step = {
-            "platform": "device",
-            "device_id": "abc-123",
-            "domain": "light",
-            "type": "turned_on",
-        }
-        ServiceValidator._extract_services(step, "automations.yaml", found)
-        assert found == []
-
-
-class TestDeviceActionService:
-    def test_valid_device_action_returns_synthetic_service(self):
-        assert (
-            _device_action_service(
-                {
-                    "device_id": "abc-123",
-                    "domain": "light",
-                    "type": "turn_on",
-                }
-            )
-            == "light.turn_on"
-        )
-
-    def test_device_conditions_and_triggers_are_not_services(self):
-        base = {
-            "device_id": "abc-123",
-            "domain": "light",
-            "type": "turn_on",
-        }
-        for key, value in (("condition", "device"), ("trigger", "device")):
-            step = {**base, key: value}
-            assert _device_action_service(step) is None
-
-    def test_missing_or_dynamic_device_action_fields_return_none(self):
-        assert (
-            _device_action_service({"device_id": "abc-123", "domain": "light"}) is None
-        )
-        assert (
-            _device_action_service(
-                {
-                    "device_id": "abc-123",
-                    "domain": "{{ domain }}",
-                    "type": "turn_on",
-                }
-            )
-            is None
-        )
+def test_malformed_service_fails_in_every_place(broken_automation):
+    config_dir, name = broken_automation
+    client = _mock_services([])
+    with patch("tools.validators.services.HAClient.from_env", return_value=client):
+        v = ServiceValidator(str(config_dir))
+        assert v.validate_all() is False
+    assert_diagnostic(v, "errors", "Malformed service 'light..turn_on'")
+    assert v.errors[0].startswith(name)
 
 
 class TestM9DataPayloadNotExtracted:
@@ -242,6 +167,35 @@ class TestServiceValidation:
             "'light.zulu' (service not loaded?)",
         ]
 
+    def test_leading_digit_and_capitals_are_known_services(self, config_dir):
+        v, result = _run_service_validation(
+            config_dir,
+            [{"action": "script.3d_printer_off"}, {"action": "Light.Turn_On"}],
+            [
+                {"domain": "script", "services": {"3d_printer_off": {}}},
+                {"domain": "light", "services": {"turn_on": {}}},
+            ],
+        )
+        assert result is True
+        assert v.errors == []
+        assert v.warnings == []
+
+    def test_device_actions_are_not_services(self, config_dir):
+        v, result = _run_service_validation(
+            config_dir,
+            [
+                {"device_id": "a", "domain": "mobile_app", "type": "notify"},
+                {"device_id": "b", "domain": "cover", "type": "close"},
+                {"action": "cover.close_cover"},
+            ],
+            [
+                {"domain": "notify", "services": {"mobile_app_phone": {}}},
+                {"domain": "cover", "services": {"close_cover": {}}},
+            ],
+        )
+        assert result is True
+        assert v.warnings == []
+
     def test_legacy_service_key_supported(self, config_dir):
         v, result = _run_service_validation(
             config_dir,
@@ -255,9 +209,10 @@ class TestServiceValidation:
                     ],
                 },
             ],
-            [{"domain": "notify", "services": {"mobile_devices": {}}}],
+            [{"domain": "notify", "services": {}}],
         )
         assert result is True
+        assert_diagnostic(v, "warnings", "Unknown service 'notify.mobile_devices'")
 
     def test_template_action_skipped(self, config_dir):
         v, result = _run_service_validation(
@@ -279,13 +234,14 @@ class TestServiceValidation:
 
     def test_secrets_yml_skipped(self, config_dir):
         f = config_dir / "secrets.yaml"
-        f.write_text("api_key: secret123\n")
+        f.write_text("action: light.in_secrets\n")
         mock_client = _mock_services([])
         with patch(
             "tools.validators.services.HAClient.from_env", return_value=mock_client
         ):
             v = ServiceValidator(str(config_dir))
             assert v.validate_all() is True
+        assert_no_diagnostic(v, "warnings")
 
     def test_non_domain_service_value_ignored(self, config_dir):
         """Bare service names without a dot (e.g. notify.group sub-services)
@@ -325,11 +281,11 @@ class TestServiceValidation:
         v, result = _run_service_validation(
             config_dir,
             {"my_script": {"sequence": [{"action": "light.turn_on", "data": {}}]}},
-            [{"domain": "light", "services": {"turn_on": {}}}],
+            [{"domain": "light", "services": {}}],
             filename="scripts.yaml",
         )
         assert result is True
-        assert_no_diagnostic(v, "warnings")
+        assert_diagnostic(v, "warnings", "Unknown service 'light.turn_on'")
 
     def test_broken_yaml_fails(self, config_dir):
         (config_dir / "automations.yaml").write_text("{{{ not valid yaml\n")
@@ -385,6 +341,16 @@ class TestOfflineDegradation:
         ):
             v = ServiceValidator(str(config_dir))
             assert v.validate_all() is False
+
+    def test_offline_leading_digit_passes(self, config_dir):
+        write_yaml(config_dir, [{"action": "script.3d_printer_off"}])
+        with patch(
+            "tools.validators.services.HAClient.from_env",
+            return_value=mock_offline_client(),
+        ):
+            v = ServiceValidator(str(config_dir))
+            assert v.validate_all() is True
+            assert_no_diagnostic(v, "errors")
 
     def test_catalog_is_none_handled(self, config_dir):
         write_yaml(
@@ -464,9 +430,7 @@ class TestEdgeCases:
 class TestL45NetworkGate:
     """L45: catalog fetch must be skipped when no domain-bearing refs exist."""
 
-    def test_no_network_call_when_no_domain_qualified_services(
-        self, config_dir, monkeypatch
-    ):
+    def test_no_network_call_when_no_domain_qualified_services(self, config_dir):
         """L45: with only bare names (no dot), the catalog fetch must be skipped."""
         write_yaml(
             config_dir,
@@ -481,11 +445,10 @@ class TestL45NetworkGate:
                 },
             ],
         )
-        # Without mocking, the gate should prevent from_env from being called
-        v = ServiceValidator(str(config_dir))
-        assert v.validate_all() is True
-        # No "skipped" message means no network call was attempted
-        assert_no_diagnostic(v, "info", "skipped")
+        with patch("tools.validators.services.HAClient.from_env") as from_env:
+            v = ServiceValidator(str(config_dir))
+            assert v.validate_all() is True
+        from_env.assert_not_called()
 
 
 class TestMain:

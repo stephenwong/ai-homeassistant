@@ -12,9 +12,10 @@ import inspect
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from tools.cache import compute_hash_status, load_cache, save_cache
+from tools.cache import cache_path, compute_hash_status, load_cache, save_cache
 from tools.common import (
     add_config_dir_arg,
     add_summary_args,
@@ -64,9 +65,17 @@ def _build_diagnostic_stderr(instance: Any) -> str:
 
 
 def _validator_source_hash(cls: type) -> str:
-    """Fingerprint the concrete validator and the shared validator base."""
+    """Fingerprint the concrete validator and all shared validator code."""
     try:
-        source = "\n".join((inspect.getsource(cls), inspect.getsource(ValidatorBase)))
+        package = Path(inspect.getfile(ValidatorBase)).parent
+        helpers = (*sorted(package.glob("*.py")), package.parent / "common.py")
+        source = "\n".join(
+            (
+                inspect.getsource(cls),
+                inspect.getsource(ValidatorBase),
+                *(path.read_text(encoding="utf-8") for path in helpers),
+            )
+        )
         return hashlib.sha256(source.encode("utf-8")).hexdigest()
     except OSError, TypeError:
         return "no-source"
@@ -176,16 +185,16 @@ def _run_one(
     We do NOT use ``contextlib.redirect_stdout`` because it mutates
     ``sys.stdout`` globally and is not thread-safe.
 
-    The file hash is computed once before validation and reused when
-    saving the cache to avoid state-drift (e.g. HA writing .storage/
-    while validation runs).
+    The file hash is computed before validation and checked again after a
+    pass. A pass is stored only when both agree, so that it never covers
+    files that changed during the run (e.g. HA writing .storage/).
     """
     start = time.perf_counter()
     try:
         instance = cls(config_dir, quiet=quiet, summary=summary)
         name = cls.__name__
 
-        # Compute hash once — reuse for both cache check and cache save.
+        # Used for the cache check, and compared again before the cache save.
         # Validators with no file dependencies are never cached.
         fhash = _cache_key(instance, cls)
 
@@ -199,14 +208,19 @@ def _run_one(
 
         # --- save to cache (only on success; failures always re-run) ---
         if result.passed:
-            _save_success_cache(
-                instance,
-                name,
-                description,
-                fhash,
-                result.duration,
-                result.stderr,
-            )
+            if fhash == _cache_key(instance, cls):
+                _save_success_cache(
+                    instance,
+                    name,
+                    description,
+                    fhash,
+                    result.duration,
+                    result.stderr,
+                )
+        else:
+            # A failure proves that any stored pass is wrong, so drop it.
+            with contextlib.suppress(OSError):
+                cache_path(instance.config_dir, name).unlink(missing_ok=True)
 
         return result
     except Exception as e:
@@ -305,6 +319,19 @@ def _print_indented_lines(
             print(f"{indent}{line}", file=file)
 
 
+def _print_passing_notes(r: ValidatorResult, limit: int = 5) -> None:
+    """Print a passing validator's skipped checks and first warnings (to stderr)."""
+    lines = r.stderr.splitlines()
+    warnings = [line for line in lines if line.startswith("WARN:")]
+    # Warnings about a skipped check come first, so that the limit does not hide them.
+    warnings.sort(key=lambda line: "offline syntax check only" not in line)
+    notes = [ln for ln in lines if ln.startswith("INFO:") and "skipped" in ln.lower()]
+    notes += warnings[:limit]
+    if len(warnings) > limit:
+        notes.append(f"... {len(warnings) - limit} more warnings, see --no-summary")
+    _print_indented_lines("\n".join(notes), file=sys.stderr)
+
+
 def _print_failure_detail(results: list[ValidatorResult], summary: bool) -> None:
     """Print detailed output for failed validators (to stderr)."""
     for r in results:
@@ -383,8 +410,11 @@ def run(args: argparse.Namespace) -> int:
         if line is not None:
             target = sys.stdout if summary else sys.stderr
             print(line, file=target)
-        if r.passed and not summary and not quiet and r.stderr.strip():
-            _print_indented_lines(r.stderr, indent="      ", file=sys.stderr)
+        if r.passed and not quiet:
+            if summary:
+                _print_passing_notes(r)
+            else:
+                _print_indented_lines(r.stderr, indent="      ", file=sys.stderr)
         if not r.passed:
             all_passed = False
 

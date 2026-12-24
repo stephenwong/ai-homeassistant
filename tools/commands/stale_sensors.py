@@ -4,6 +4,7 @@ import argparse
 import sys
 
 from tools.common import (
+    StoreOnce,
     add_config_dir_arg,
     add_summary_args,
     positive_int,
@@ -35,16 +36,18 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument(
         "--exclude-domains",
+        action=StoreOnce,
         help="Comma-separated domains to completely exclude (default: none)",
     )
     parser.add_argument(
         "--exclude-platforms",
+        action=StoreOnce,
         help="Comma-separated platforms to exclude "
         "(OVERRIDES the defaults; defaults: template,group,derivative,...)",
     )
     parser.add_argument(
         "--only-domains",
-        default=",".join(sorted(DEFAULT_ONLY_DOMAINS)),
+        action=StoreOnce,
         help=(
             "Comma-separated domains to analyze "
             f"(default: {','.join(sorted(DEFAULT_ONLY_DOMAINS))})"
@@ -79,12 +82,17 @@ def run(args: argparse.Namespace) -> int:
     if only_domains is None:
         only_domains = set(DEFAULT_ONLY_DOMAINS)
 
+    # An empty value means "exclude nothing", not "use the defaults".
+    exclude_platforms = _parse_csv_arg(args.exclude_platforms)
+    if exclude_platforms is None and args.exclude_platforms is not None:
+        exclude_platforms = set()
+
     validator = StaleSensorValidator(
         config_dir=args.config,
         threshold_hours=args.threshold,
         only_domains=only_domains,
         exclude_domains=_parse_csv_arg(args.exclude_domains),
-        exclude_platforms=_parse_csv_arg(args.exclude_platforms),
+        exclude_platforms=exclude_platforms,
         ignore_restored=args.ignore_restored,
         fail_on_stale=args.fail_on_stale,
         summary=summary,

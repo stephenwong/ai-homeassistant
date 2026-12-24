@@ -10,14 +10,27 @@ import re
 import tarfile
 from collections.abc import Iterator
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO, Literal, TypedDict
 
-BACKUP_DIR = Path(
-    os.environ.get("BACKUP_DIR", Path(__file__).parent.parent / "backups")
-)
+from tools import common
+
+_REPO_ROOT = Path(__file__).parent.parent
+
+
+def _configured_backup_dir() -> Path:
+    """Return the folder that BACKUP_DIR names, counted from the repository root."""
+    folder = os.environ.get("BACKUP_DIR", "backups")
+    # As in the Makefile: expand ~/ at the start, but not ~ alone or ~name/.
+    if folder.startswith("~/"):
+        return Path(folder).expanduser()
+    return _REPO_ROOT / folder
+
+
+BACKUP_DIR = _configured_backup_dir()
 _BACKUP_RE = re.compile(r"^ha_config_(\d{8})_(\d{6})\.tar\.gz$")
 _CHANGELOG_RE = re.compile(r"^ha_config_\d{8}_\d{6}\.changelog$")
+_SECRETS_FILENAMES = {"secret.yaml", "secret.yml", "secrets.yaml", "secrets.yml"}
 
 
 class BackupRecord(TypedDict):
@@ -34,6 +47,18 @@ _ARTIFACT_GLOB: dict[ArtifactKind, str] = {
     "backup": "*.tar.gz",
     "changelog": "*.changelog",
 }
+
+
+def load_backup_dir() -> None:
+    """Load ``.env`` and apply its BACKUP_DIR. Call only from a script entry point."""
+    global BACKUP_DIR  # noqa: PLW0603
+    common.load_env_file()
+    BACKUP_DIR = _configured_backup_dir()
+
+
+def is_secrets_file(name: str) -> bool:
+    """Return whether *name* is a secrets file of Home Assistant or Zigbee2MQTT."""
+    return PurePosixPath(name).name.lower() in _SECRETS_FILENAMES
 
 
 def changelog_path_for(backup: BackupRecord) -> Path:
@@ -121,10 +146,12 @@ def iter_tarball_file_members(path: Path) -> Iterator[tuple[str, IO[bytes]]]:
 
     Skips non-file members (directories, symlinks) and members where
     ``extractfile()`` returns None or raises KeyError. Member names are
-    normalized by stripping a leading ``./`` prefix.
+    normalized by stripping a leading ``./`` prefix, and bytes that are not
+    valid UTF-8 are escaped.
 
-    Raises ``tarfile.TarError`` or ``OSError`` if the archive cannot be
-    opened. Callers should catch these and apply their own error-reporting
+    Raises ``tarfile.TarError``, ``OSError``, ``EOFError`` or ``zlib.error``
+    if the archive cannot be opened or is damaged, possibly after some members
+    were yielded. Callers should catch these and apply their own error-reporting
     policy (the two callers have different return-value contracts on error).
 
     The caller MUST consume each yielded file_obj before advancing the
@@ -138,6 +165,7 @@ def iter_tarball_file_members(path: Path) -> Iterator[tuple[str, IO[bytes]]]:
             name = member.name
             while name.startswith("./"):
                 name = name[2:]
+            name = name.encode("utf-8", "backslashreplace").decode("utf-8")
             try:
                 extracted = tar.extractfile(member)
             except KeyError:
@@ -145,3 +173,7 @@ def iter_tarball_file_members(path: Path) -> Iterator[tuple[str, IO[bytes]]]:
             if extracted is None:
                 continue
             yield name, extracted
+        # tarfile takes a damaged header for the end of the archive. Read on to
+        # the real end, where gzip compares its checksum.
+        while tar.fileobj.read(1 << 20):
+            pass

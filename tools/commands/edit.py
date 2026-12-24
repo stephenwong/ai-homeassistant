@@ -6,6 +6,7 @@ and --remove operations.  All writes use atomic save via YAMLEditor.
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,15 +18,19 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from tools.common import (
+    StoreOnce,
     add_config_dir_arg,
     add_summary_args,
     fail_stderr,
+    folder_lock,
     resolve_summary,
 )
-from tools.ha.yaml_editor import YAMLEditor
+from tools.ha.yaml_editor import ValidationError, YAMLEditor
 
 _SAFE_YAML = YAML(typ="safe")
 _ALLOWED_FILES = frozenset({"automations.yaml", "scripts.yaml"})
+# Home Assistant requires text here and refuses null.
+_TEXT_KEYS = frozenset({"id", "alias", "description"})
 
 
 class _ShapeKind(StrEnum):
@@ -75,12 +80,15 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--set",
         nargs="+",
+        action="extend",
         metavar="KEY=VALUE",
         help="Set top-level KEY=VALUE pairs (at least one required). "
-        "Values are parsed as YAML.",
+        "Values are parsed as YAML, except id, alias and description, "
+        "which are stored as text.",
     )
     parser.add_argument(
         "--add",
+        action=StoreOnce,
         metavar="JSON",
         help="Add a new entry from a JSON string.",
     )
@@ -156,30 +164,31 @@ def run(args: argparse.Namespace) -> int:
     editor = YAMLEditor(target_file)
 
     try:
-        if args.add is not None:
-            # Keep JSON parsing and add-specific validation ahead of shape
-            # resolution and the shared mutation boundary.
-            return _run_add(editor, args.add, quiet)
-
-        # --show (or default), --set, --remove
-        if args.show or not any([args.set, args.remove]):
+        # --show (or default)
+        if args.add is None and not args.set and not args.remove:
             return _run_show(editor, args.alias)
 
-        shape = _resolve_shape(editor)
+        # --add, --set, --remove: no other edit may start before this one is saved.
+        with folder_lock(target_file.parent):
+            if args.add is not None:
+                # Keep JSON parsing and add-specific validation ahead of shape
+                # resolution and the shared mutation boundary.
+                return _run_add(editor, args.add, quiet)
 
-        alias: str = args.alias
+            shape = _resolve_shape(editor)
 
-        if args.set:
-            return _run_set(editor, alias, args.set, quiet, shape=shape)
+            alias: str = args.alias
 
-        if args.remove:
+            if args.set:
+                return _run_set(editor, alias, args.set, quiet, shape=shape)
+
             return _run_remove(editor, alias, quiet, shape=shape)
 
-        return 1  # pragma: no cover  # unreachable; satisfies type checker
-
-    except OSError as e:
+    except BrokenPipeError:
+        raise  # from printing, not from the file; ha_cli.main handles it
+    except (OSError, UnicodeDecodeError) as e:
         return fail_stderr(f"could not read {target_file}: {e}")
-    except YAMLError as e:
+    except (YAMLError, ValueError) as e:
         return fail_stderr(f"could not parse {target_file}: {e}")
 
 
@@ -267,7 +276,9 @@ def _run_add(
         return fail_stderr("--add value must be a JSON object")
 
     def add_script(ed: YAMLEditor, _alias: str) -> str:
-        key = str(entry.get("id") or entry.get("alias") or "")
+        # Home Assistant takes neither an id in a script nor a key like "My Script".
+        name = str(entry.pop("id", None) or entry.get("alias") or "")
+        key = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
         if not key:
             raise ValueError("--add requires 'id' or 'alias' key for script files")
         ed.add_script(key, entry)
@@ -312,7 +323,11 @@ def _run_set(
                 f"--set does not support nested paths; got '{key}' "
                 "(set a flat top-level key)"
             )
-        updates[key] = _parse_value(value.strip())
+        parse = _parse_text if key in _TEXT_KEYS else _parse_value
+        try:
+            updates[key] = parse(value.strip())
+        except ValueError as e:
+            return fail_stderr(f"--set {key}: {e}")
 
     return _run_mutation(
         editor,
@@ -348,8 +363,14 @@ def _save_and_report(editor: YAMLEditor, success_message: str, quiet: bool) -> i
     """Save an edit and translate expected write failures to CLI diagnostics."""
     try:
         editor.save()
-    except OSError as e:
+    except (OSError, ValidationError) as e:
         return fail_stderr(f"could not write {editor.path}: {e}")
+    except IndexError:
+        # ruamel.yaml cannot write a comment above a top-level [...] list.
+        return fail_stderr(
+            f"could not write {editor.path}: move or remove the comment above the "
+            "top-level [...] list, or write the list with one '- ' entry per item"
+        )
     if not quiet:
         print(success_message)
     return 0
@@ -376,6 +397,14 @@ def _run_remove(
     )
 
 
+def _parse_text(raw: str) -> str:
+    """Return *raw* as literal text; one pair of surrounding quotes is removed."""
+    if len(raw) > 1 and raw[0] in "'\"" and raw[0] == raw[-1]:
+        value = _parse_value(raw)
+        return value if isinstance(value, str) else raw
+    return raw
+
+
 def _parse_value(raw: str) -> Any:
     """Parse a single key=value string using YAML for booleans/ints etc.
 
@@ -385,8 +414,11 @@ def _parse_value(raw: str) -> Any:
         [1,2] -> list         '"true"' -> literal str "true"
     To force a literal string that looks like another type, wrap it in
     single or double quotes (e.g. --set foo='"true"').
+    Raises ValueError for a list or mapping that does not parse.
     """
     try:
         return _SAFE_YAML.load(raw)
     except YAMLError, ValueError, TypeError:
+        if raw.startswith(("[", "{", "- ")) and not raw.startswith(("{{", "{%")):
+            raise ValueError(f"not a valid YAML list or mapping: {raw}") from None
         return raw

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.helpers import write_storage_registries, write_yaml
+from tests.helpers import assert_diagnostic, write_storage_registries, write_yaml
 from tools.validators.references import ReferenceValidator, main
 
 
@@ -716,6 +716,50 @@ class TestExtractEntitiesFromTemplate:
         )
         assert "climate.hvac" in result
 
+    @pytest.mark.parametrize("quote", ["'", '"'])
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "states('light.hall')",
+            "states('light.hall', rounded=True)",
+            "states( 'light.hall' )",
+            "states['light.hall'].state",
+            "has_value('light.hall')",
+            "expand('light.hall') | list",
+            "state_translated('light.hall')",
+            "is_state('light.hall', 'on')",
+            "is_state('light.hall' , 'on')",
+            "is_state( 'light.hall', 'on')",
+            "is_state('light.hall' if night else lamp, 'on')",
+            "is_state_attr('light.hall', 'effect', 'x')",
+            "state_attr('light.hall', 'effect')",
+            "state_attr('light.hall' if night else lamp, 'effect')",
+            "state_attr_translated('light.hall', 'effect')",
+        ],
+    )
+    def test_every_supported_form(self, validator, expression, quote):
+        template = "{{ " + expression.replace("'", quote) + " }}"
+        assert validator.extract_entities_from_template(template) == {"light.hall"}
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "{{ is_state('light.' ~ room, 'on') }}",
+            "{{ is_state('light.' + room, 'on') }}",
+            "{{ is_state('light.%s' % room, 'on') }}",
+            "{{ is_state('light.{}'.format(room), 'on') }}",
+            "{{ state_attr('sensor.temp_' ~ room, 'x') }}",
+            "{{ value_json.states.pump.value }}",
+            "{# states('light.old') #}{{ 1 }}",
+        ],
+    )
+    def test_fragments_and_comments_are_not_entities(self, validator, template):
+        assert validator.extract_entities_from_template(template) == set()
+
+    def test_unknown_entity_in_has_value_fails(self, config_dir, validator):
+        write_yaml(config_dir, [{"value_template": "{{ has_value('sensor.gone') }}"}])
+        assert validator.validate_all() is False
+
 
 @pytest.mark.parametrize(
     ("extractor", "singular", "plural", "first", "second"),
@@ -810,14 +854,194 @@ class TestExtractEntityReferences:
 
 class TestGetConfigDefinedEntitiesEdgeCases:
     def test_automation_with_id_but_no_alias(self, setup_config):
-        (setup_config / "automations.yaml").write_text(
+        automations = setup_config / "automations.yaml"
+        automations.write_text(
             "- id: morning_lights_on\n"
             "  trigger:\n    platform: time\n"
             "  action:\n    service: test\n"
+            "    entity_id: automation.morning_lights_on\n"
         )
         v = ReferenceValidator(str(setup_config))
-        entities = v.get_config_defined_entities()
-        assert "automation.morning_lights_on" in entities
+        assert v.validate_file_references(automations) is False
+        assert any(
+            "Unknown entity 'automation.morning_lights_on'" in e for e in v.errors
+        )
+
+
+class TestRegisteredEntityIds:
+    """The registry decides the entity id of an item that it already knows."""
+
+    @pytest.fixture
+    def renamed_config(self, tmp_path):
+        rows = [
+            ("automation.old_name", "automation", "1"),
+            ("input_boolean.guests", "input_boolean", "guest_mode"),
+            ("script.old_script", "script", "new_script"),
+            ("scene.old_scene", "homeassistant", "7"),
+            ("sensor.old_total", "min_max", "total"),
+            ("sensor.old_power", "template", "power"),
+            ("sensor.old_tank", "template", "tank"),
+            ("binary_sensor.old_door", "template", "doors-front"),
+            ("sensor.old_ring", "template", "bell-ring"),
+        ]
+        write_storage_registries(
+            tmp_path,
+            entities=[
+                {"entity_id": e, "id": f"{n:032}", "platform": p, "unique_id": u}
+                for n, (e, p, u) in enumerate(rows)
+            ],
+            devices=[],
+            areas=[],
+        )
+        (tmp_path / "configuration.yaml").write_text(
+            "input_boolean:\n  guest_mode: {}\n"
+            "sensor:\n"
+            "  - {platform: min_max, name: New total, unique_id: total}\n"
+            "  - {platform: min_max, name: Fresh, unique_id: fresh}\n"
+            "template: !include templates.yaml\n"
+        )
+        (tmp_path / "templates.yaml").write_text(
+            "- sensor:\n"
+            "    - {name: New power, unique_id: power}\n"
+            "    - {default_entity_id: sensor.new_tank, unique_id: tank}\n"
+            "    - {name: Fresh template, unique_id: fresh}\n"
+            "- unique_id: doors\n"
+            "  binary_sensor:\n"
+            "    - {name: New door, unique_id: front}\n"
+            "    - {name: Side door}\n"
+            "- unique_id: bell\n"
+            "  triggers: [{trigger: event, event_type: bell}]\n"
+            "  sensor: {name: New ring, unique_id: ring}\n"
+        )
+        (tmp_path / "automations.yaml").write_text(
+            "- id: '1'\n  alias: New name\n- id: '2'\n  alias: Fresh\n"
+        )
+        (tmp_path / "scripts.yaml").write_text("new_script: {}\n")
+        (tmp_path / "scenes.yaml").write_text("- id: 7\n  name: New scene\n")
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        ("derived", "registered"),
+        [
+            ("automation.new_name", "automation.old_name"),
+            ("input_boolean.guest_mode", "input_boolean.guests"),
+            ("script.new_script", "script.old_script"),
+            ("scene.new_scene", "scene.old_scene"),
+            ("sensor.new_total", "sensor.old_total"),
+            ("sensor.new_power", "sensor.old_power"),
+            ("sensor.new_tank", "sensor.old_tank"),
+            ("binary_sensor.new_door", "binary_sensor.old_door"),
+            ("sensor.new_ring", "sensor.old_ring"),
+        ],
+    )
+    def test_derived_id_fails_and_registered_id_passes(
+        self, renamed_config, derived, registered
+    ):
+        test_file = renamed_config / "test.yaml"
+        test_file.write_text(f"entity_id: {registered}\n")
+        v = ReferenceValidator(str(renamed_config))
+        assert v.validate_file_references(test_file) is True
+
+        test_file.write_text(f"entity_id: {derived}\n")
+        assert v.validate_file_references(test_file) is False
+        assert any(derived in e and registered in e for e in v.errors)
+
+    @pytest.mark.parametrize(
+        "entity_id",
+        [
+            "automation.fresh",
+            "sensor.fresh",
+            "sensor.fresh_template",
+            "binary_sensor.side_door",
+        ],
+    )
+    def test_unregistered_item_keeps_derived_id(self, renamed_config, entity_id):
+        test_file = renamed_config / "test.yaml"
+        test_file.write_text(f"entity_id: {entity_id}\n")
+        v = ReferenceValidator(str(renamed_config))
+        assert v.validate_file_references(test_file) is True
+
+
+class TestRuntimeScenes:
+    _CREATE = "action: scene.create\n      data:\n        scene_id: before\n"
+    _RESTORE = "action: scene.turn_on\n      target: {entity_id: scene.before}\n"
+
+    def _validate(self, setup_config, automation_steps, script_step=None):
+        automations = setup_config / "automations.yaml"
+        automations.write_text(
+            "- alias: A\n  actions:\n"
+            + "".join(f"    - {step}" for step in automation_steps)
+        )
+        if script_step is not None:
+            (setup_config / "scripts.yaml").write_text(
+                f"save:\n  sequence:\n    - {script_step}"
+            )
+        v = ReferenceValidator(str(setup_config))
+        return v.validate_file_references(automations)
+
+    def test_scene_created_in_same_automation(self, setup_config):
+        assert self._validate(setup_config, [self._CREATE, self._RESTORE]) is True
+
+    def test_scene_created_in_script(self, setup_config):
+        assert self._validate(setup_config, [self._RESTORE], self._CREATE) is True
+
+    def test_scene_that_nothing_creates_fails(self, setup_config):
+        assert self._validate(setup_config, [self._RESTORE]) is False
+
+    @pytest.mark.parametrize("key", ["action", "service"])
+    @pytest.mark.parametrize(
+        ("action", "option", "domain"),
+        [
+            ("scene.create", "scene_id", "scene"),
+            ("group.set", "object_id", "group"),
+            ("device_tracker.see", "dev_id", "device_tracker"),
+        ],
+    )
+    def test_every_action_that_creates_an_entity(
+        self, setup_config, action, option, domain, key
+    ):
+        create = f"{key}: {action}\n      data: {{{option}: made}}\n"
+        assert self._validate(
+            setup_config, [create, f"if: \"{{{{ expand('{domain}.made') }}}}\"\n"]
+        )
+        assert not self._validate(
+            setup_config, [create, f"if: \"{{{{ expand('{domain}.other') }}}}\"\n"]
+        )
+
+
+class TestSplitAndChildDevices:
+    @pytest.mark.parametrize(
+        ("device_id", "valid", "warns"),
+        [
+            ("new1", True, False),
+            ("new2", True, False),
+            ("child", True, False),
+            ("old", True, True),
+            ("made_up", False, False),
+        ],
+    )
+    def test_device_reference(self, tmp_path, device_id, valid, warns):
+        write_storage_registries(tmp_path, entities=[], devices=[], areas=[])
+        (tmp_path / ".storage" / "core.device_registry").write_text(
+            json.dumps(
+                {
+                    "version": 3,
+                    "minor_version": 4,
+                    "data": {
+                        "devices": [
+                            {"id": "new1", "composite_device_id": "old"},
+                            {"id": "new2", "composite_device_id": "old"},
+                        ],
+                        "child_devices": [{"id": "child", "parent_device_id": "new1"}],
+                    },
+                }
+            )
+        )
+        test_file = tmp_path / "test.yaml"
+        test_file.write_text(f"device_id: {device_id}\n")
+        v = ReferenceValidator(str(tmp_path))
+        assert v.validate_file_references(test_file) is valid
+        assert any("split" in w for w in v.warnings) is warns
 
 
 class TestValidateFileReferences:
@@ -860,9 +1084,16 @@ class TestValidateFileReferences:
 
     def test_skips_secrets_yaml(self, setup_config):
         test_file = setup_config / "secrets.yaml"
-        test_file.write_text("api_key: secret123\n")
+        test_file.write_text("entity_id: sensor.missing\n")
         v = ReferenceValidator(str(setup_config))
         assert v.validate_file_references(test_file) is True
+
+    def test_missing_registry_fails(self, setup_config):
+        (setup_config / ".storage" / "core.entity_registry").unlink()
+        test_file = setup_config / "test.yaml"
+        test_file.write_text("name: no references\n")
+        v = ReferenceValidator(str(setup_config))
+        assert v.validate_file_references(test_file) is False
 
     def test_empty_file(self, setup_config):
         test_file = setup_config / "empty.yaml"
@@ -913,6 +1144,113 @@ class TestValidateAll:
         assert v.validate_all() is True
 
 
+def test_unknown_entity_fails_in_every_place(broken_automation):
+    config_dir, name = broken_automation
+    write_storage_registries(config_dir, entities=[], devices=[], areas=[])
+    v = ReferenceValidator(str(config_dir))
+    assert v.validate_all() is False
+    assert_diagnostic(v, "errors", f"{name}: Unknown entity 'input_boolean.nope'")
+
+
+class TestUnknownEntityInPackage:
+    """A package may use entities from sections that the extractor cannot read."""
+
+    @staticmethod
+    def _validate(tmp_path, body, entity_id, *, in_package=True, entities=()):
+        write_storage_registries(
+            tmp_path, entities=list(entities), devices=[], areas=[]
+        )
+        automation = (
+            "automation:\n  - alias: A\n    triggers:\n"
+            f"      - {{trigger: state, entity_id: {entity_id}}}\n"
+        )
+        (tmp_path / "packages").mkdir()
+        (tmp_path / "packages" / "p.yaml").write_text(
+            body + (automation if in_package else "")
+        )
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include_dir_named packages\n"
+            + ("" if in_package else automation)
+        )
+        v = ReferenceValidator(str(tmp_path))
+        return v, v.validate_all()
+
+    @pytest.mark.parametrize(
+        ("body", "entity_id", "source"),
+        [
+            ("utility_meter:\n  daily: {}\n", "sensor.daily", "utility_meter"),
+            ("mqtt:\n  sensor: {name: Tank}\n", "sensor.tank", "mqtt"),
+            ("my_integration: {}\n", "light.custom", "my_integration"),
+            ("climate:\n  platform: x\n", "climate.x", "climate"),
+            ("scene:\n  platform: x\n", "scene.x", "scene"),
+            ("group:\n  Living Room: {}\n", "group.living_room", "group"),
+            ("template:\n  sensor: {state: 1}\n", "sensor.template_sensor", "sensor"),
+            ("template:\n  sensor: {name: '{{ x }}'}\n", "sensor.y", "sensor"),
+            ("template:\n  use_blueprint: {path: a.yaml}\n", "sensor.b", "template"),
+            (
+                "script:\n  s:\n    sequence:\n      - action: group.set\n"
+                "        data: {object_id: '{{ room }}_open'}\n",
+                "group.hall_open",
+                "group",
+            ),
+        ],
+    )
+    def test_warns_when_a_section_may_define_it(
+        self, tmp_path, body, entity_id, source
+    ):
+        v, valid = self._validate(tmp_path, body, entity_id)
+        assert valid is True
+        assert_diagnostic(
+            v,
+            "warnings",
+            f"Unknown entity '{entity_id}', "
+            f"unless one of these sections defines it: {source}",
+        )
+
+    @pytest.mark.parametrize(
+        "body", ["climate:\n  platform: x\n", "recorder: {}\n", "group:\n  g: {}\n"]
+    )
+    def test_fails_when_no_section_can_define_it(self, tmp_path, body):
+        v, valid = self._validate(tmp_path, body, "light.nope")
+        assert valid is False
+        assert_diagnostic(v, "errors", "Unknown entity 'light.nope'")
+
+    def test_top_level_file_still_fails(self, tmp_path):
+        v, valid = self._validate(tmp_path, "mqtt: {}\n", "light.x", in_package=False)
+        assert valid is False
+        assert_diagnostic(v, "errors", "Unknown entity 'light.x'")
+
+    def test_renamed_entity_still_fails(self, tmp_path):
+        v, valid = self._validate(
+            tmp_path,
+            "mqtt: {}\nlight:\n  {platform: group, name: Hall, unique_id: h}\n",
+            "light.hall",
+            entities=[
+                {
+                    "entity_id": "light.hallway",
+                    "id": "1",
+                    "platform": "group",
+                    "unique_id": "h",
+                }
+            ],
+        )
+        assert valid is False
+        assert_diagnostic(v, "errors", "it is registered as 'light.hallway'")
+
+
+def test_scene_created_in_included_actions(config_dir):
+    (config_dir / "actions").mkdir()
+    (config_dir / "actions" / "a.yaml").write_text(
+        "- action: scene.create\n  data: {scene_id: before}\n"
+        "- action: scene.turn_on\n  target: {entity_id: scene.before}\n"
+    )
+    (config_dir / "configuration.yaml").write_text(
+        "automation:\n  - alias: A\n    actions: !include actions/a.yaml\n"
+    )
+    v = ReferenceValidator(str(config_dir))
+    assert v.validate_all() is True, v.errors
+
+
 class TestGetEntitySummary:
     def test_summary_structure(self, setup_config):
         v = ReferenceValidator(str(setup_config))
@@ -922,6 +1260,8 @@ class TestGetEntitySummary:
         assert summary["sensor"]["count"] == 2  # temperature + disabled_temp
         assert summary["sensor"]["enabled"] == 1
         assert summary["sensor"]["disabled"] == 1
+        assert summary["light"]["enabled"] == 1
+        assert summary["light"]["disabled"] == 0
 
     def test_summary_examples(self, setup_config):
         v = ReferenceValidator(str(setup_config))
@@ -942,11 +1282,8 @@ class TestPrintResults:
         v = ReferenceValidator(str(setup_config), summary=True)
         v.print_results()
         captured = capsys.readouterr()
-        assert "AVAILABLE ENTITIES" not in captured.out
-        assert (
-            "PASS" in captured.out
-            or "Entity/device references is valid" in captured.out
-        )
+        assert captured.out == "PASS Entity/device references\n"
+        assert captured.err == ""
 
     def test_summary_mode_no_emoji(self, setup_config, capsys):
         v = ReferenceValidator(str(setup_config), summary=True)
@@ -983,8 +1320,9 @@ class TestReferenceValidatorMain:
         monkeypatch.setattr("sys.argv", ["reference_validator", str(setup_config)])
         assert main() == 0
 
-    def test_main_invalid(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["reference_validator", "/nonexistent"])
+    def test_main_invalid(self, setup_config, monkeypatch):
+        (setup_config / "automations.yaml").write_text("entity_id: sensor.missing\n")
+        monkeypatch.setattr("sys.argv", ["reference_validator", str(setup_config)])
         assert main() == 1
 
 
@@ -1084,6 +1422,7 @@ class TestCoverageExtras:
         v.print_results()
         captured = capsys.readouterr()
         assert captured.out == ""
+        assert captured.err == ""
 
 
 def test_disabled_device_referenced_warns(validator, config_dir):
@@ -1382,3 +1721,127 @@ class TestValidateFileReferencesHelpers:
         refs = validator.extract_entity_references(data)
         assert "light.kitchen" in refs
         assert "binary_sensor.motion" in refs
+
+
+class TestEntityNotationsOfHomeAssistant:
+    """Notations that Home Assistant accepts, on lights that exist."""
+
+    @pytest.fixture
+    def validator(self, tmp_path):
+        write_storage_registries(
+            tmp_path,
+            entities=[
+                {"entity_id": "light.kitchen", "id": "1" * 32},
+                {"entity_id": "light.hall", "id": "2" * 32},
+            ],
+            devices=[{"id": "device_001"}],
+            areas=[],
+        )
+        return ReferenceValidator(str(tmp_path))
+
+    @staticmethod
+    def _validate(validator, data):
+        write_yaml(validator.config_dir, data)
+        return validator.validate_all()
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            {"entity_id": "light.kitchen, light.hall"},
+            {"entity_id": "Light.Kitchen"},
+            {"entity_id": "ALL"},
+            {"device_id": "none"},
+            {"entity_id": f"{'1' * 32}, {'2' * 32}"},
+        ],
+    )
+    def test_accepted(self, validator, target):
+        assert self._validate(validator, [{"target": target}]) is True
+        assert validator.errors == []
+
+    def test_unknown_part_is_named_alone(self, validator):
+        data = [{"entity_id": "light.kitchen, light.nope"}]
+        assert self._validate(validator, data) is False
+        assert len(validator.errors) == 1
+        assert "'light.nope'" in validator.errors[0]
+
+    def test_unknown_registry_id_in_string_fails(self, validator):
+        data = [{"entity_id": f"{'1' * 32}, {'3' * 32}"}]
+        assert self._validate(validator, data) is False
+
+    def test_device_ids_are_not_split(self, validator):
+        """Home Assistant reads a device_id string as one ID."""
+        data = [{"device_id": "device_001, device_001"}]
+        assert self._validate(validator, data) is False
+
+    @pytest.mark.parametrize(
+        ("target", "unknown"),
+        [
+            ({"device_id": ""}, "device ''"),
+            ({"device_id": " device_001 "}, "device ' device_001 '"),
+            ({"entity_id": ""}, "entity ''"),
+            ({"entity_id": "light.kitchen,"}, "entity ''"),
+        ],
+    )
+    def test_empty_or_padded_id_fails(self, validator, target, unknown):
+        """Home Assistant trims only the parts of an entity_id string."""
+        assert self._validate(validator, [{"target": target}]) is False
+        assert len(validator.errors) == 1
+        assert validator.errors[0].endswith(f"Unknown {unknown}")
+
+    def test_empty_area_id_warns(self, validator):
+        assert self._validate(validator, [{"target": {"area_id": ""}}]) is True
+        assert any("Unknown area ''" in w for w in validator.warnings)
+
+    def test_script_fields_named_like_id_keys(self, validator):
+        field = {"name": "X", "description": "Y", "selector": {"entity": {}}}
+        names = ("entity_id", "entities", "device_id")
+        script = {"flash": {"fields": dict.fromkeys(names, field), "sequence": []}}
+        write_yaml(validator.config_dir, script, "scripts.yaml")
+        assert validator.validate_all() is True
+
+    @pytest.mark.parametrize("entity_id", ["light.nope", "light.living-room"])
+    def test_unknown_scene_entity_fails(self, validator, entity_id):
+        assert self._validate(validator, [{"entities": {entity_id: "on"}}]) is False
+
+
+class TestEntityPositions:
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"at": "input_datetime.gone"},
+            {"at": ["07:00:00", "input_datetime.gone"]},
+            {"after": "input_datetime.gone"},
+            {"before": "input_datetime.gone"},
+            {"above": "input_number.gone"},
+            {"below": "input_number.gone"},
+            {"zone": "zone.gone"},
+            {"snapshot_entities": ["light.gone"]},
+            {"add_entities": ["light.gone"]},
+            {"media_player_entity_id": "media_player.gone"},
+            {"area_id": "{{ states('input_select.gone') }}"},
+            {"entities": {"sun.sun": {"state": "{{ states('sensor.gone') }}"}}},
+        ],
+    )
+    def test_unknown_entity_fails(self, config_dir, validator, data):
+        write_yaml(config_dir, [data])
+        assert validator.validate_all() is False
+        assert any("Unknown entity" in e for e in validator.errors)
+
+    def test_other_values_pass(self, config_dir, validator):
+        write_yaml(
+            config_dir,
+            [
+                {"at": "07:00:00"},
+                {"above": "12.5", "below": 20},
+                {"after": "sunset", "before": "sunrise"},
+                {"zone": "zone.home"},
+                {"zone": "example.com"},
+                {"entities": {"sun.sun": {"entity_id": ["light.old_member"]}}},
+            ],
+        )
+        write_yaml(
+            config_dir,
+            {"zone": {"name": "Work", "latitude": 1.5, "longitude": 2.5}},
+            "configuration.yaml",
+        )
+        assert validator.validate_all() is True

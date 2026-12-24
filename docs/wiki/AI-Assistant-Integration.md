@@ -12,7 +12,7 @@ Both OpenCode and Antigravity share a single source of truth for connection sett
 
 ```mermaid
 flowchart TD
-    Config[".ha-mcp-url / .env<br/>http://192.168.1.100:9583/private_token"]
+    Config[".ha-mcp-url<br/>http://192.168.1.100:9583/private_token"]
 
     subgraph OpenCode["🤖 OpenCode"]
         OC["opencode.json<br/>(Reads .ha-mcp-url directly)"]

@@ -16,8 +16,11 @@ Subcommands:
 """
 
 import argparse
+import io
+import os
 import sys
 
+from tools import common
 from tools.commands import (
     curl,
     edit,
@@ -50,8 +53,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Top-level entry point. Returns process exit code."""
+    # Windows gives a pipe or file the system code page, which cannot hold "μ".
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        common.load_env_file()
+    except (OSError, ValueError) as e:
+        # Offline commands do not need it. The others load it again and then fail.
+        print(f"WARN: could not read .env: {e}", file=sys.stderr)
 
     # Each subparser sets `func` via set_defaults; call it.
     func = getattr(args, "func", None)
@@ -61,7 +73,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         rc = func(args)
+        print(end="", flush=True)  # unlike sys.stdout.flush(), safe without a stdout
         return rc if isinstance(rc, int) and not isinstance(rc, bool) else 1
+    except BrokenPipeError:
+        # The reader has gone. Keep Python's own flush at exit from failing again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130

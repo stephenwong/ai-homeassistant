@@ -16,6 +16,8 @@ home-assistant_v2.db*
 .storage/auth_cache/
 .storage/auth_cache/**
 .storage/auth_provider.homeassistant
+.storage/auth_module.totp
+.storage/backup
 .storage/http.auth
 .storage/esphome.encryption_keys
 .storage/cloud
@@ -30,11 +32,16 @@ themes/
 # Large .storage files not needed locally
 .storage/trace.saved_traces
 
+# Copy of the Frigate config that make push uploads for Home Assistant's own backups
+/frigate_config.yml
+
 # Runtime/cache directories
+/.cache/
 .cloud/
 deps/
 tts/
 __pycache__/
+.cache/validators/
 
 # Zigbee2MQTT - pull config.yaml and coordinator_backup.json but not runtime state
 zigbee2mqtt/database.db

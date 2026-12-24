@@ -125,7 +125,7 @@ If the user says "this worked before" or "this broke recently", search changelog
 make changelog-search PATTERN='media_player.play_media' DAYS=7
 
 # Search archive contents across backups if looking for full snapshot states
-make backup-search PATTERN='media_player.play_media' LIMIT=5
+make backup-search PATTERN='media_player.play_media'   # LIMIT=5 searches only the five newest
 
 # Check a specific changelog directly
 cat backups/ha_config_YYYYMMDD_HHMMSS.changelog

@@ -17,7 +17,10 @@ def mock_clients():
     ):
         mock_ws = MagicMock(spec=HAWSClient)
         session = MagicMock(spec=requests.sessions.Session)
-        session.get.return_value = make_response({"attributes": {}})
+        # An unknown entity makes the command use the entity name as the trace id.
+        session.get.return_value = make_response(
+            "not found", status=404, content_type="text/plain"
+        )
         mock_rest = HAClient("http://ha:8123", "tok", session=session)
         mock_from_env.return_value = mock_ws
         mock_rest_from_env.return_value = mock_rest

@@ -1,10 +1,16 @@
 """Tests for tools/ha_cli.py — top-level CLI dispatcher."""
 
+import os
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.helpers import copy_tools, mock_json_client
+from tools.common import load_env_file
 from tools.ha_cli import _COMMAND_MODULES, build_parser, main
+from tools.validators.ha_official import HAOfficialValidator
 
 
 class TestBuildParser:
@@ -121,3 +127,114 @@ class TestMain:
             mock_parser_factory.return_value = parser
             result = main(["validate"])
         assert result == 2
+
+
+class TestStandardOutput:
+    """Run the real program, because the encoding and the pipe belong to the process."""
+
+    def _popen(self, config_dir, **env):
+        return subprocess.Popen(
+            [
+                sys.executable,
+                str(copy_tools(config_dir) / "ha_cli.py"),
+                "edit",
+                "automations",
+                "-c",
+                str(config_dir),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONPATH": str(config_dir), **env},
+        )
+
+    def test_output_is_utf8_whatever_the_system_encoding(self, tmp_path):
+        alias = "PM2.5 above 35 \u03bcg"
+        (tmp_path / "automations.yaml").write_text(
+            f'- id: "1"\n  alias: "{alias}"\n', encoding="utf-8"
+        )
+        process = self._popen(tmp_path, PYTHONIOENCODING="cp1252")
+        out, err = process.communicate(timeout=60)
+        assert process.returncode == 0, err
+        assert out.decode("utf-8").strip() == alias
+
+    # One alias stays in the buffer until the end of the program, 3000 do not fit in it.
+    @pytest.mark.parametrize("count", [1, 3000])
+    def test_reader_that_stops_early_gets_no_error(self, tmp_path, count):
+        (tmp_path / "automations.yaml").write_text(
+            "".join(
+                f'- id: "{i}"\n  alias: Automation {i:04d} {"x" * 60}\n'
+                for i in range(count)
+            ),
+            encoding="utf-8",
+        )
+        process = self._popen(tmp_path)
+        process.stdout.close()
+        err = process.stderr.read()
+        process.stderr.close()
+        assert process.wait(timeout=60) == 1
+        assert err == b""
+
+    def test_missing_stdout_is_not_an_error(self):
+        with (
+            patch("tools.commands.reload.run", return_value=0),
+            patch("sys.stdout", None),
+        ):
+            assert main(["reload"]) == 0
+
+
+class TestEnvFileIsLoadedFirst:
+    """Timeouts that are set only in .env must reach the command."""
+
+    @pytest.fixture(autouse=True)
+    def _timeouts_only_in_env_file(self, monkeypatch):
+        values = {"HA_RELOAD_TIMEOUT": "77", "HA_VALIDATION_TIMEOUT": "60"}
+
+        def load_env_file():
+            for name, value in values.items():
+                monkeypatch.setenv(name, value)
+
+        for name in values:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr("tools.common.load_env_file", load_env_file)
+
+    def test_reload_timeout(self, monkeypatch):
+        client = mock_json_client()
+        monkeypatch.setattr("tools.reload_config.HAClient.from_env", lambda: client)
+        monkeypatch.setattr(
+            "tools.reload_config.detect_changed_services",
+            lambda **_: {"automation/reload"},
+        )
+        main(["reload"])
+        assert client.timeout == 77
+
+    def test_validation_timeout(self, monkeypatch, tmp_path):
+        seen = []
+        monkeypatch.setattr(
+            HAOfficialValidator,
+            "run_ha_check_config",
+            lambda self: seen.append(self.validation_timeout),
+        )
+        monkeypatch.setattr(
+            "tools.commands.validate._VALIDATORS", [(HAOfficialValidator, "official")]
+        )
+        (tmp_path / "configuration.yaml").touch()
+        main(["validate", "--config", str(tmp_path)])
+        assert seen == [60]
+
+
+@pytest.mark.parametrize("kind", ["folder", "utf-16"])
+def test_unreadable_env_file_does_not_stop_an_offline_command(
+    kind, monkeypatch, tmp_path, capsys
+):
+    env_file = tmp_path / ".env"
+    if kind == "folder":
+        env_file.mkdir()
+    else:
+        env_file.write_text("HA_TOKEN=x\n", encoding=kind)
+    monkeypatch.setattr("tools.common.load_env_file", lambda: load_env_file(env_file))
+    (tmp_path / "automations.yaml").write_text("- alias: Hall light\n")
+
+    assert main(["edit", "automations", "--config", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Hall light\n"
+    assert "WARN: could not read .env" in captured.err

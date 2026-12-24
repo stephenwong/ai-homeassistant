@@ -1,6 +1,7 @@
 """Tests for tools/ha_official_validator.py - official HA validation."""
 
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -286,15 +287,14 @@ class TestM11StderrNoiseFilter:
 class TestM12RuntimeErrorScoping:
     """M12: RuntimeError suppression must be scoped to benign-package context."""
 
-    def test_runtimeerror_with_package_marker_suppressed(self, validator):
+    def test_package_install_error_line_suppressed(self, validator):
         stdout = (
-            "Unable to install package somepkg\n"
-            "Traceback (most recent call last):\n"
-            "  File '/srv/foo.py', line 1, in <module>\n"
-            "raise RuntimeError('boom')\n"
+            "ERROR:homeassistant.util.package:Unable to install package somepkg\n"
+            "ERROR:homeassistant.config:Invalid config for demo\n"
         )
         validator.parse_check_config_output(stdout, "")
-        assert not any("RuntimeError" in e for e in validator.errors)
+        assert not any("Unable to install package" in e for e in validator.errors)
+        assert any("Invalid config for demo" in e for e in validator.errors)
 
     def test_runtimeerror_with_package_marker_still_survives(self, validator):
         stdout = (
@@ -314,6 +314,7 @@ class TestM12RuntimeErrorScoping:
         assert any("RuntimeError" in e for e in validator.errors), (
             "genuine HA RuntimeError must not be blanket-suppressed"
         )
+        assert any("async_setup.py" in i for i in validator.info)
 
 
 class TestRunHACheckConfig:
@@ -339,8 +340,23 @@ class TestRunHACheckConfig:
         ):
             assert validator.run_ha_check_config() is False
 
-    def test_failed_check_without_output_has_diagnostic(self, validator):
-        mock_result = make_completed_process(returncode=1)
+    @pytest.mark.parametrize(
+        "stdout,error",
+        [
+            (
+                "",
+                "Home Assistant configuration check failed without diagnostics "
+                "(exit code 3)",
+            ),
+            (
+                "Aborting script, could not install dependency colorlog==6.12.0\n",
+                "HA Check: Aborting script, could not install dependency "
+                "colorlog==6.12.0",
+            ),
+        ],
+    )
+    def test_failed_check_without_report_has_diagnostic(self, validator, stdout, error):
+        mock_result = make_completed_process(returncode=3, stdout=stdout)
 
         with patch(
             "tools.validators.ha_official.subprocess.run",
@@ -348,7 +364,7 @@ class TestRunHACheckConfig:
         ):
             assert validator.run_ha_check_config() is False
 
-        assert validator.errors
+        assert validator.errors == [error]
 
     def test_timeout(self, validator):
         with patch(
@@ -390,6 +406,223 @@ class TestRunHACheckConfig:
             assert validator.run_ha_check_config() is True
         assert len(validator.errors) == 0
         assert len(validator.warnings) >= 1
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "ERROR:homeassistant.components.automation:Automation with alias 'X' "
+            "failed to setup triggers and has been disabled: expected str at "
+            "'triggers[0].to'. Got True",
+            "ERROR:homeassistant.components.automation:Automation with alias 'Report "
+            "0 errors' failed to setup actions and has been disabled: required key not "
+            "provided at 'actions[0].event'",
+            "ERROR:homeassistant.components.automation:Failed to generate automation "
+            "from blueprint: Missing input who",
+            "ERROR:homeassistant.components.script:Script with alias 'X' could not be "
+            "validated and has been disabled: not a valid option at 'sequenze'",
+            "    - Invalid config for 'input_boolean' at configuration.yaml, line 6: "
+            "'nme' is an invalid option for 'input_boolean'",
+            "    - Setup of package 'p1' failed: Invalid package definition 'p1': "
+            "expected a dictionary. Package will not be initialized",
+        ],
+    )
+    def test_exit0_fails_on_yaml_that_ha_refuses(self, validator, line):
+        heading = "Incorrect config\n" if line.startswith(" ") else ""
+        mock_result = make_completed_process(returncode=0, stdout=f"{heading}{line}\n")
+        with patch(
+            "tools.validators.ha_official.subprocess.run", return_value=mock_result
+        ):
+            assert validator.run_ha_check_config() is False
+        assert len(validator.errors) == 1
+        assert line.removeprefix("    - ") in validator.errors[0]
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "Integration 'hue' could not be loaded",
+            "Integration 'my_custom' not found",
+            "Integration hue caused error: No module named 'aiohue'",
+            "Requirements for hue not found: ['aiohue==4.8.0'].",
+            "Invalid trigger 'my_custom.event' specified",
+            'Invalid condition "my_custom.is_on" specified',
+            "invalid template (TemplateAssertionError: No filter named 'my_filter'.)",
+            "invalid template (TemplateAssertionError: No test named 'my_test'.)",
+            "not a file for dictionary value 'http->ssl_key'",
+            "file not readable for dictionary value 'http->ssl_key'",
+            "not a directory for dictionary value 'homeassistant->media_dirs->nas'",
+            "directory not readable for dictionary value 'homeassistant->media_dirs'",
+        ],
+    )
+    def test_exit0_tolerates_what_is_missing_only_locally(self, validator, reason):
+        line = (
+            "ERROR:homeassistant.components.automation:Automation with alias 'X' "
+            f"failed to setup triggers and has been disabled: {reason}"
+        )
+        mock_result = make_completed_process(returncode=0, stdout=f"{line}\n")
+        with patch(
+            "tools.validators.ha_official.subprocess.run", return_value=mock_result
+        ):
+            assert validator.run_ha_check_config() is True
+        assert validator.errors == []
+        assert any(reason in w for w in validator.warnings)
+
+    def test_report_keeps_messages_but_not_the_dumped_section(self, validator):
+        stdout = (
+            "\x1b[1;37mIncorrect config\x1b[0m\n"
+            "  \x1b[1;33mrest_command:\x1b[0m \x1b[33m\x1b[33m\n"
+            "    - Invalid config for 'rest_command' at configuration.yaml, line 4: "
+            "required key 'url' not provided\n"
+            "Invalid config for 'rest_command' at configuration.yaml, line 5: expected "
+            "a mapping for dictionary value 'headers', got [{'token': 'FAKE-0'}]\n"
+            "    - door: \x1b[36m[source configuration.yaml:5]\x1b[33m\n"
+            "          authorization: FAKE-1 \x1b[36m[source configuration.yaml:7]\n"
+            "          - FAKE-2\n"
+            "FAKE-3\n"
+            "\x1b[0m\n"
+            "  \x1b[1;33mtemplate:\x1b[0m \x1b[33m\x1b[33m\n"
+            "    - Invalid config for 'template' at configuration.yaml, line 9: bad\n"
+            "    - [{'token': 'FAKE-4'}]\n"
+            "\x1b[0m\n"
+            "\x1b[1;37mSuccessful config (partial)\x1b[0m\n"
+        )
+        mock_result = make_completed_process(returncode=0, stdout=stdout)
+        with patch(
+            "tools.validators.ha_official.subprocess.run", return_value=mock_result
+        ):
+            assert validator.run_ha_check_config() is False
+        stored = validator.errors + validator.warnings + validator.info
+        assert len(validator.errors) == 3
+        assert any("required key 'url'" in e for e in validator.errors)
+        assert any("expected a mapping" in e for e in validator.errors)
+        assert not any("FAKE" in entry for entry in stored)
+
+    @pytest.mark.parametrize(
+        "line,kept",
+        [
+            (
+                "Automation with alias 'X' has been disabled: Unable to determine "
+                "action at 'actions[0]'. Got {'actoin': 'a.b', 'data': {'c': 'FAKE'}}",
+                "Unable to determine action at 'actions[0]'",
+            ),
+            (
+                "Blueprint 'X' generated invalid automation with inputs {'c': 'FAKE'}: "
+                "not a valid option at 'triggers[0].too'. Got 'FAKE'",
+                "not a valid option at 'triggers[0].too'",
+            ),
+            (
+                "Automation with alias 'Forgot [garage] door' has been disabled: not a "
+                "valid option at 'triggers[0].webhok_id'. Got 'FAKE'",
+                "'Forgot [garage] door' has been disabled: not a valid option at "
+                "'triggers[0].webhok_id'",
+            ),
+        ],
+    )
+    def test_quoted_yaml_is_not_repeated(self, validator, line, kept):
+        validator.parse_check_config_output(
+            f"ERROR:homeassistant.components.automation:{line}\n", ""
+        )
+        assert len(validator.errors) == 1
+        assert kept in validator.errors[0]
+        assert "FAKE" not in validator.errors[0]
+
+    @pytest.mark.parametrize(
+        "section,message",
+        [
+            (
+                "homeassistant:",
+                "Invalid config for 'homeassistant' at configuration.yaml, line 2: "
+                "invalid latitude",
+            ),
+            ("crashy:", "Unexpected error calling config validator: 'boom'"),
+            ("General Errors:", "Secret nope not defined"),
+        ],
+    )
+    def test_failed_check_names_the_reason(self, validator, section, message):
+        stdout = (
+            "\x1b[1mTesting configuration at /config\x1b[0m\n"
+            "\x1b[1;37mFailed config\x1b[0m\n"
+            f"  \x1b[1;31m{section}\x1b[0m \x1b[31m\x1b[31m\n"
+            f"    - {message}\n"
+        )
+        if section != "General Errors:":
+            stdout += "    - name: FAKE \x1b[36m[source configuration.yaml:3]\x1b[31m\n"
+        stdout += "\x1b[0m\n\x1b[1;37mSuccessful config (partial)\x1b[0m\n"
+        mock_result = make_completed_process(returncode=1, stdout=stdout)
+        with patch(
+            "tools.validators.ha_official.subprocess.run", return_value=mock_result
+        ):
+            assert validator.run_ha_check_config() is False
+        assert validator.errors == [f"HA Check: {message}"]
+
+    def test_unchecked_integrations_are_named_in_warnings(self, validator):
+        stdout = (
+            "\x1b[1;37mIncorrect config\x1b[0m\n"
+            "  \x1b[1;33mGeneral Warnings:\x1b[0m \x1b[33m\x1b[33m\n"
+            "    - Integration error: homekit - Requirements for homekit not found: "
+            "['HAP-python==5.0.0'].\n"
+            "    - Platform error 'sensor' from integration 'waqi' - Requirements for "
+            "waqi not found: ['aiowaqi==3.1.0'].\n"
+            "\x1b[0m\n"
+            "\x1b[1;37mSuccessful config (partial)\x1b[0m\n"
+            "  \x1b[1mGeneral Warnings:\x1b[0m\n"
+        )
+        validator.parse_check_config_output(stdout, "")
+        assert validator.errors == []
+        assert len(validator.warnings) == 2
+        assert "homekit" in validator.warnings[0]
+        assert "waqi" in validator.warnings[1]
+
+    def test_package_phrase_in_an_alias_is_not_package_noise(self, validator):
+        validator.parse_check_config_output(
+            "ERROR:homeassistant.util.package:Unable to install package zeroconf\n"
+            "ERROR:homeassistant.components.automation:Automation with alias 'Check "
+            "water requirements for the garden' has been disabled: expected str\n",
+            "",
+        )
+        assert len(validator.errors) == 1
+        assert "requirements for the garden" in validator.errors[0]
+
+    def test_only_tracebacks_of_package_records_lose_their_location(self, validator):
+        validator.parse_check_config_output(
+            "ERROR:homeassistant.config:Unexpected error calling config validator\n"
+            "Traceback (most recent call last):\n"
+            '  File "/config/custom_components/foo/config.py", line 3, in validate\n'
+            "KeyError: 'x'\n"
+            "ERROR:homeassistant.util.package:Unable to install package bar\n"
+            '  File "/tmp/build/setup.py", line 1, in <module>\n',
+            "",
+        )
+        assert any("foo/config.py" in line for line in validator.info)
+        assert not any("setup.py" in line for line in validator.info)
+
+    def test_missing_libturbojpeg_is_not_reported(self, validator):
+        validator.parse_check_config_output(
+            "ERROR:homeassistant.components.camera.img_util:Error loading "
+            "libturbojpeg; Camera snapshot performance will be sub-optimal\n"
+            "RuntimeError: Unable to locate turbojpeg library automatically. You may "
+            "specify the turbojpeg library path manually.\n",
+            "",
+        )
+        assert validator.errors == []
+        assert validator.warnings == []
+
+    def test_check_leaves_storage_unchanged(self, config_dir, validator):
+        storage = config_dir / ".storage"
+        storage.mkdir()
+        registry = storage / "core.device_registry"
+        registry.write_text("original")
+
+        def fake_run(cmd, **_kwargs):
+            target = Path(cmd[cmd.index("--config") + 1])
+            assert (target / "configuration.yaml").exists()
+            (target / ".storage" / "core.device_registry").write_text("migrated")
+            return make_completed_process(stdout=f"WARNING: look at {target}\n")
+
+        with patch("tools.validators.ha_official.subprocess.run", side_effect=fake_run):
+            assert validator.run_ha_check_config() is True
+        assert registry.read_text() == "original"
+        assert [path.name for path in storage.iterdir()] == ["core.device_registry"]
+        assert str(config_dir) in validator.warnings[0]
 
     def test_nonzero_exit_treats_parsed_errors_as_authoritative(self, validator):
         mock_result = make_completed_process(returncode=1, stdout="ERROR: bad config\n")
@@ -517,3 +750,14 @@ class TestParseStderr:
         v = validator
         v._parse_stderr("something unusual happened")
         assert v.errors
+
+
+def test_bluetooth_packages_match_home_assistant_pins():
+    """check_config replaces every package whose version differs from these pins."""
+    import json
+    from importlib.metadata import version
+    from importlib.resources import files
+
+    manifest = files("homeassistant") / "components/bluetooth/manifest.json"
+    pins = dict(r.split("==") for r in json.loads(manifest.read_text())["requirements"])
+    assert {name: version(name) for name in pins} == pins

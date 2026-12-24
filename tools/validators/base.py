@@ -1,5 +1,6 @@
 """Shared validator base classes for Home Assistant configuration tools."""
 
+import glob
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
@@ -8,9 +9,20 @@ from typing import Any
 
 import yaml
 
+# Home Assistant reads YAML with the C parser, which accepts tabs as separators.
+try:
+    from yaml import CSafeLoader as _SafeLoader
+except ImportError:
+    from yaml import SafeLoader as _SafeLoader  # type: ignore[assignment]
 
-class HAYamlLoader(yaml.SafeLoader):
+
+class HAYamlLoader(_SafeLoader):
     """Custom YAML loader that handles Home Assistant specific tags."""
+
+    def __init__(self, stream: Any) -> None:
+        """Keep the path of the open file, which the C parser does not store."""
+        super().__init__(stream)
+        self.name = getattr(stream, "name", "<file>")
 
 
 _HA_TAGS = [
@@ -21,6 +33,7 @@ _HA_TAGS = [
     "!include_dir_list",
     "!input",
     "!secret",
+    "!env_var",
 ]
 
 _YAML_GLOB_PATTERNS = ("*.yaml", "*.yml")
@@ -56,6 +69,11 @@ for _tag in _HA_TAGS:
     HAYamlLoader.add_constructor(_tag, _make_tag_constructor(_tag))
 
 
+def is_include_tag(value: Any) -> bool:
+    """Return whether *value* is the loader's text for an ``!include*`` tag."""
+    return isinstance(value, str) and value.startswith("!include")
+
+
 class ValidatorBase(ABC):
     """Base class for Home Assistant configuration validators."""
 
@@ -78,14 +96,79 @@ class ValidatorBase(ABC):
         Used by the caching layer to determine when a cached result is stale.
         Subclasses override this to declare their file dependencies.
         """
-        return list(_YAML_GLOB_PATTERNS)
+        return [*_YAML_GLOB_PATTERNS, *self.included_file_deps()]
+
+    def included_file_deps(self) -> list[str]:
+        """Return the included files as patterns relative to config_dir."""
+        return [
+            glob.escape(str(path.relative_to(self.config_dir)))
+            for path in self.get_included_files()
+        ]
 
     def get_yaml_files(self) -> list[Path]:
-        """Get all top-level YAML files in the config directory."""
+        """Get the top-level YAML files and every file that they include."""
         yaml_files: list[Path] = []
         for pattern in _YAML_GLOB_PATTERNS:
             yaml_files.extend(self.config_dir.glob(pattern))
-        return sorted(yaml_files)
+        return sorted({*yaml_files, *self.get_included_files()})
+
+    def include_targets(self, value: Any, source: Path) -> list[Path]:
+        """Return the files inside config_dir that an include tag points to.
+
+        Follows Home Assistant's rules: the path is relative to *source*, the
+        folder tags look into subfolders, and they skip ``secrets.yaml`` and
+        every name that starts with a dot.
+        """
+        if not is_include_tag(value):
+            return []
+        tag, _, raw = value.partition(" ")
+        if not raw.strip():
+            return []
+        target = (source.parent / raw.strip()).resolve()
+        if tag == "!include":
+            files = [target]
+        else:
+            files = [
+                path
+                for path in sorted(target.rglob("*.yaml"))
+                if path.name != "secrets.yaml"
+                and not any(
+                    part.startswith(".") for part in path.relative_to(target).parts
+                )
+            ]
+        return [
+            path
+            for path in files
+            if path.is_file() and path.is_relative_to(self.config_dir)
+        ]
+
+    def get_included_files(self) -> list[Path]:
+        """Return every file reached from configuration.yaml by include tags."""
+        found: set[Path] = set()
+        queue = [self.config_dir / "configuration.yaml"]
+        while queue:
+            source = queue.pop()
+            try:
+                with source.open(encoding="utf-8") as f:
+                    data = yaml.load(f, Loader=HAYamlLoader)
+            except OSError, ValueError, TypeError, yaml.YAMLError:
+                continue  # load_yaml_checked() reports it
+            values = [data]
+            visited: set[int] = set()  # an anchor may contain itself
+            while values:
+                value = values.pop()
+                if isinstance(value, dict | list):
+                    if id(value) not in visited:
+                        visited.add(id(value))
+                        values.extend(
+                            value.values() if isinstance(value, dict) else value
+                        )
+                    continue
+                for path in self.include_targets(value, source):
+                    if path not in found:
+                        found.add(path)
+                        queue.append(path)
+        return sorted(found)
 
     def iter_yaml_payloads(self) -> Iterator[tuple[Path, Any]]:
         """Yield ``(path, data)`` for each non-secrets YAML file in ``config_dir``.
@@ -153,6 +236,8 @@ class ValidatorBase(ABC):
             self.errors.append(f"{file_path}: YAML syntax error - {e}")
         except UnicodeDecodeError as e:
             self.errors.append(f"{file_path}: Encoding error - {e}")
+        except ValueError as e:
+            self.errors.append(f"{file_path}: Invalid YAML value - {e}")
         except OSError as e:
             self.errors.append(f"{file_path}: Could not read file - {e}")
         return None, False

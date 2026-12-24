@@ -1,19 +1,38 @@
 """Tests for tools/ha/client.py — the shared HA REST API client."""
 
 import asyncio
+import os
+import socket
 import sys
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import aiohttp
 import pytest
 import requests
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from tests.helpers import make_response
-from tools.common import HARequestError, MissingTokenError
+from tools.common import HAAuthError, HARequestError, MissingTokenError
 from tools.ha.client import _MAX_RESULT_MESSAGES, HAClient, HAWSClient
 
 
 def _mock_session() -> MagicMock:
     return MagicMock(spec=requests.sessions.Session)
+
+
+def _call_with_server(handler, func):
+    """Return func(url) while a local server answers every request with handler."""
+
+    async def run():
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", handler)
+        async with TestServer(app) as server:
+            return await asyncio.to_thread(func, str(server.make_url("")))
+
+    # A proxy set on the developer's computer must not get these requests.
+    with patch.dict(os.environ, no_proxy="127.0.0.1"):
+        return asyncio.run(run())
 
 
 class TestInit:
@@ -26,6 +45,10 @@ class TestInit:
     def test_url_trailing_slash_stripped(self):
         c = HAClient("http://ha.local:8123/", "tok")
         assert c.url == "http://ha.local:8123"
+
+    def test_trailing_spaces_stripped(self):
+        c = HAClient("http://ha.local:8123 ", "tok ")
+        assert (c.url, c.token) == ("http://ha.local:8123", "tok")
 
     def test_missing_token_raises(self):
         with pytest.raises(MissingTokenError, match="HA_TOKEN") as exc_info:
@@ -202,6 +225,43 @@ def test_verb_raises_on_request_exception(verb, url, exception):
         getattr(c, verb)(url)
 
 
+async def _redirect(request):
+    """Redirect /<status> to /new, which returns the method and body it received."""
+    if request.path == "/new":
+        return web.json_response([request.method, await request.text()])
+    return web.Response(status=int(request.path[1:]), headers={"Location": "/new"})
+
+
+@pytest.mark.parametrize(
+    ("verb", "status"), [("post", 301), ("post", 302), ("post", 303), ("delete", 302)]
+)
+def test_write_that_a_redirect_turns_into_get_raises(verb, status):
+    with pytest.raises(HARequestError, match=r"redirected to .*/new"):
+        _call_with_server(
+            _redirect, lambda url: getattr(HAClient(url, "tok"), verb)(f"/{status}")
+        )
+
+
+def test_redirect_that_keeps_the_method_still_writes():
+    response = _call_with_server(
+        _redirect, lambda url: HAClient(url, "tok").post("/308", json={"a": 1})
+    )
+    assert response.json() == ["POST", '{"a": 1}']
+
+
+def test_netrc_login_does_not_replace_token(tmp_path, monkeypatch):
+    (tmp_path / "netrc").write_text("default login u password p\n")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+
+    async def echo_login(request):
+        return web.json_response(request.headers["Authorization"])
+
+    login = _call_with_server(
+        echo_login, lambda url: HAClient(url, "tok").get_json("/api/")
+    )
+    assert login == "Bearer tok"
+
+
 def test_request_merges_caller_headers_without_typeerror():
     """M4: passing headers= must merge, not collide with the client's defaults."""
     session = _mock_session()
@@ -270,13 +330,18 @@ class TestGetJson:
         c = HAClient("http://ha.local:8123", "tok", session=session)
         assert c.get_json("/api/") == {"message": "API running."}
 
-    def test_non_2xx_raises_with_body_preview(self):
+    @pytest.mark.parametrize(
+        ("status", "error"),
+        [(401, HAAuthError), (403, HAAuthError), (500, HARequestError)],
+    )
+    def test_non_2xx_raises_with_body_preview(self, status, error):
         session = _mock_session()
-        resp = make_response("Unauthorized", status=401, content_type="text/plain")
+        resp = make_response("Refused", status=status, content_type="text/plain")
         session.get.return_value = resp
         c = HAClient("http://ha.local:8123", "tok", session=session)
-        with pytest.raises(HARequestError, match="HTTP 401"):
+        with pytest.raises(HARequestError, match=f"HTTP {status}: Refused") as exc_info:
             c.get_json("/api/")
+        assert exc_info.type is error
 
     def test_non_json_response_raises(self):
         session = _mock_session()
@@ -388,6 +453,17 @@ def test_common_constructor_rejects_missing_token(client_cls):
     with pytest.raises(MissingTokenError, match="HA_TOKEN") as exc_info:
         client_cls("http://ha.local:8123", "")
     assert isinstance(exc_info.value, HARequestError)
+
+
+@pytest.mark.parametrize("token", ["SEC\nRET", "\u201cSECRET\u201d"])
+@pytest.mark.parametrize(
+    "client_cls", [HAClient, HAWSClient], ids=["rest", "websocket"]
+)
+def test_common_constructor_rejects_broken_token_without_showing_it(client_cls, token):
+    with pytest.raises(HARequestError, match="HA_TOKEN contains") as exc_info:
+        client_cls("http://ha.local:8123", token)
+    assert "SEC" not in str(exc_info.value)
+    assert "RET" not in str(exc_info.value)
 
 
 class TestHAWSAuthenticate:
@@ -564,6 +640,57 @@ class TestHAWSCommand:
         c._authenticate = AsyncMock(side_effect=OSError("network down"))
         with pytest.raises(HARequestError, match="cannot connect"):
             asyncio.run(c._command("system_log/list"))
+
+    @pytest.mark.parametrize(
+        ("error", "text"),
+        [
+            (aiohttp.WSMessageTypeError("Received message 8:1000"), "was lost"),
+            (TimeoutError(), "no answer from .* within 10s"),
+        ],
+        ids=["closed", "timeout"],
+    )
+    def test_failure_after_connecting_is_explained(self, error, text):
+        _ws, _sf, c = _create_mock_ws_client([error])
+        with pytest.raises(HARequestError, match=text) as exc_info:
+            c.command("trace/list")
+        assert "cannot connect" not in str(exc_info.value)
+
+    def test_timeout_covers_the_handshake(self):
+        """The server accepts the connection and never answers."""
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            url = f"http://127.0.0.1:{server.getsockname()[1]}"
+            command = HAWSClient(url, "tok", timeout=1)._command("trace/list")
+            # wait_for stops a client that keeps aiohttp's limit of five minutes.
+            with pytest.raises(HARequestError, match="within 1s"):
+                asyncio.run(asyncio.wait_for(command, 10))
+
+    @pytest.mark.parametrize(
+        ("host", "result"),
+        [("127.0.0.1", "x" * 5_000_000), ("known-to-system-only.local", "ok")],
+        ids=["answer-above-4-mib", "mdns-name"],
+    )
+    def test_real_server_answers(self, monkeypatch, host, result):
+        async def handler(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_json({"type": "auth_required"})
+            await ws.receive_json()
+            await ws.send_json({"type": "auth_ok"})
+            await ws.receive_json()
+            await ws.send_json(
+                {"type": "result", "id": 1, "success": True, "result": result}
+            )
+            return ws
+
+        def lookup(_host, port, *_args, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", lookup)
+        answer = _call_with_server(
+            handler,
+            lambda url: HAWSClient(url.replace("127.0.0.1", host), "tok").command("x"),
+        )
+        assert answer == result
 
     def test_deliberate_request_error_is_preserved(self):
         _ws, _sf, c = _create_mock_ws_client([])

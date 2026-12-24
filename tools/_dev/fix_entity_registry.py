@@ -5,7 +5,10 @@ Removes stale entries that block base entity names and renames
 suffixed entries to their correct base names.
 """
 
+import argparse
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -129,15 +132,26 @@ def fix_entity_registry_data(data: dict) -> tuple[dict, int, int]:
         items = data_payload.get(section, [])
         before = len(items)
         items[:] = [
-            item for item in items if item.get("unique_id") not in STALE_UNIQUE_IDS
+            item
+            for item in items
+            if item.get("unique_id") not in STALE_UNIQUE_IDS
+            or not item.get("entity_id", "").startswith(("automation.", "scene."))
         ]
         removed += before - len(items)
+
+    in_use = {item.get("entity_id") for item in data_payload.get("entities", [])}
 
     for section in ["entities", "deleted_entities"]:
         for item in data_payload.get(section, []):
             old_eid = item.get("entity_id", "")
             if old_eid in RENAMES:
                 new_eid = RENAMES[old_eid]
+                if section == "entities" and new_eid in in_use:
+                    print(
+                        f"WARN: {new_eid} is still in use, {old_eid} not renamed",
+                        file=sys.stderr,
+                    )
+                    continue
                 item["entity_id"] = new_eid
                 renamed += 1
 
@@ -164,12 +178,26 @@ def main(path: Path | None = None) -> int:
 
     print(f"\nTotal: {removed} removed, {renamed} renamed")
     print(f"Writing {registry_file}...")
-    registry_file.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    # A rename onto a symbolic link would replace the link, not the file behind it.
+    registry_file = registry_file.resolve()
+    tmp_file = registry_file.with_name(f"{registry_file.name}.tmp")
+    try:
+        with tmp_file.open("w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(registry_file, tmp_file)
+        tmp_file.replace(registry_file)
+    except OSError as exc:
+        tmp_file.unlink(missing_ok=True)
+        print(f"ERROR: could not write {registry_file}: {exc}", file=sys.stderr)
+        return 1
     print("Done.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", nargs="?", type=Path, default=REGISTRY_PATH)
+    raise SystemExit(main(parser.parse_args().path))

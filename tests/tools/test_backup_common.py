@@ -6,6 +6,7 @@ import tarfile
 import pytest
 
 from tests.helpers import make_tar
+from tools import backup_common
 from tools.backup_common import (
     backup_path_for_changelog,
     changelog_path_for,
@@ -14,6 +15,26 @@ from tools.backup_common import (
     iter_tarball_file_members,
     parse_backup_filename,
 )
+
+
+@pytest.mark.parametrize(
+    ("value", "folder"),
+    [
+        ("~/my backups", "home/my backups"),
+        ("~", "repo/~"),
+        ("~nobody/backups", "repo/~nobody/backups"),
+        ("backups", "repo/backups"),
+    ],
+)
+def test_home_folder_is_expanded_as_in_the_makefile(
+    tmp_path, monkeypatch, value, folder
+):
+    monkeypatch.setattr(backup_common, "BACKUP_DIR", None)
+    monkeypatch.setattr(backup_common, "_REPO_ROOT", tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BACKUP_DIR", value)
+    backup_common.load_backup_dir()
+    assert tmp_path / folder == backup_common.BACKUP_DIR
 
 
 class TestIterTarballFileMembers:
@@ -42,7 +63,7 @@ class TestIterTarballFileMembers:
         tar_path = make_tar(
             tmp_path,
             {"config/real.yaml": "content\n"},
-            symlinks={"link.yaml": "config/test.yaml"},
+            symlinks={"link.yaml": "config/real.yaml"},
         )
         result = list(iter_tarball_file_members(tar_path))
         assert len(result) == 1
@@ -58,6 +79,11 @@ class TestIterTarballFileMembers:
         tar_path = make_tar(tmp_path, {}, name="empty.tar.gz")
         result = list(iter_tarball_file_members(tar_path))
         assert result == []
+
+    def test_non_utf8_member_name_is_escaped(self, tmp_path):
+        tar_path = make_tar(tmp_path, {"config/K\udcfcche.yaml": "k: 1\n"})
+        ((name, _file),) = iter_tarball_file_members(tar_path)
+        assert name.encode("utf-8") == b"config/K\\udcfcche.yaml"
 
     def test_propagates_tar_error(self, tmp_path):
         bad = tmp_path / "bad.tar.gz"

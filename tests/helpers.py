@@ -2,6 +2,8 @@
 
 import io
 import json
+import random
+import shutil
 import subprocess
 import tarfile
 from argparse import ArgumentParser
@@ -15,6 +17,13 @@ import yaml
 
 from tools.backup_common import BackupRecord
 from tools.ha.client import HAClient, HARequestError
+
+
+def copy_tools(folder: Path) -> Path:
+    """Copy tools/ into *folder*, because a program reads the .env beside its tools/."""
+    source = Path(__file__).resolve().parents[1] / "tools"
+    ignore = shutil.ignore_patterns("__pycache__")
+    return shutil.copytree(source, folder / "tools", ignore=ignore)
 
 
 def make_tar(
@@ -48,6 +57,21 @@ def make_tar(
                 info.linkname = target
                 tar.addfile(info)
     return tar_path
+
+
+def make_damaged_tar(tmp_path: Path, damage: str, name: str = "bad.tar.gz") -> Path:
+    """Create an archive that is cut off ("cut") or has zeroed bytes ("zeros")."""
+    rng = random.Random(1)
+    files = {
+        f"config/room{i:02d}.yaml": f"needle {i}\n{rng.randbytes(4000).hex()}\n"
+        for i in range(20)
+    }
+    path = make_tar(tmp_path, files, name=name)
+    data = path.read_bytes()
+    middle = len(data) // 2
+    rest = b"" if damage == "cut" else bytes(512) + data[middle + 512 :]
+    path.write_bytes(data[:middle] + rest)
+    return path
 
 
 def make_backup_record(path: Path, filename: str, timestamp: datetime) -> BackupRecord:

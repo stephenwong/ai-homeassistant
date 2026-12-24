@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Entity and device reference validator for Home Assistant configuration files.
 
 Validates that all entity references in configuration files actually exist.
@@ -21,18 +20,40 @@ from tools.validators._templates import is_dynamic_or_tag, is_jinja_template
 from tools.validators.base import ValidatorBase, format_diagnostics
 from tools.validators.entity_definitions import EntityDefinitionExtractor
 
+# Each literal must be a complete argument: ``'light.' ~ room`` is a fragment.
+# In ``'light.a' if night else 'light.b'`` the literal before ``if`` is complete.
 _TEMPLATE_PATTERNS = [
     re.compile(p)
-    for p in [
-        r"states\('([^']+)'\)",
-        r'states\("([^"]+)"\)',
-        r"states\.([a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*)",
-        r"is_state\('([^']+)'",
-        r'is_state\("([^"]+)"',
-        r"state_attr\('([^']+)'",
-        r'state_attr\("([^"]+)"',
-    ]
+    for q in ("'", '"')
+    for p in (
+        rf"(?<![\w.])(?:states|has_value|expand|state_translated)"
+        rf"\s*\(\s*{q}([^{q}]+){q}\s*[,)]",
+        rf"(?<![\w.])(?:is_state|is_state_attr|state_attr|state_attr_translated)"
+        rf"\s*\(\s*{q}([^{q}]+){q}\s*(?:,|if\b)",
+        rf"(?<![\w.])states\s*\[\s*{q}([^{q}]+){q}\s*\]",
+    )
 ]
+_TEMPLATE_PATTERNS.append(
+    re.compile(r"(?<![\w.])states\.([a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*)")
+)
+_TEMPLATE_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
+
+# Keys that hold an entity ID or something else, such as a time or a number.
+_OPTIONAL_ENTITY_KEYS = {
+    "above",
+    "add_entities",
+    "after",
+    "at",
+    "before",
+    "below",
+    "media_player_entity_id",
+    "snapshot_entities",
+}
+_LITERAL_ENTITY_RE = re.compile(r"[a-z_]+\.[a-z0-9_]+")
+
+# Home Assistant splits comma-separated strings for entities, not for these.
+_DEVICE_KEYS = {"device_id", "device_ids"}
+_AREA_KEYS = {"area_id", "area_ids"}
 
 
 class DomainSummary(TypedDict):
@@ -64,7 +85,7 @@ def _print_entity_summary(summary: dict[str, DomainSummary]) -> None:
 class RegistrySpec(NamedTuple):
     """Configuration for loading and caching a HA ``.storage/`` registry.
 
-    Bundles the six parameters ``ReferenceValidator._load_registry`` previously
+    Bundles the parameters ``ReferenceValidator._load_registry`` previously
     took positionally, so call sites read as named specs rather than
     positional argument lists.
     """
@@ -75,6 +96,7 @@ class RegistrySpec(NamedTuple):
     cache_attr: str
     missing_bucket: str
     label: str
+    extra_list_key: str | None = None
 
 
 _ENTITY_REGISTRY_SPEC = RegistrySpec(
@@ -93,6 +115,7 @@ _DEVICE_REGISTRY_SPEC = RegistrySpec(
     cache_attr="_devices",
     missing_bucket="errors",
     label="Device registry",
+    extra_list_key="child_devices",
 )
 
 _AREA_REGISTRY_SPEC = RegistrySpec(
@@ -134,8 +157,7 @@ class ReferenceValidator(ValidatorBase):
 
     def file_deps(self) -> list[str]:
         return [
-            "*.yaml",
-            "*.yml",
+            *super().file_deps(),
             *[
                 f".storage/{spec.filename}"
                 for spec in (
@@ -187,7 +209,10 @@ class ReferenceValidator(ValidatorBase):
 
         try:
             result = load_storage_registry(
-                registry_file, list_key=spec.list_key, key_field=spec.key_field
+                registry_file,
+                list_key=spec.list_key,
+                key_field=spec.key_field,
+                extra_list_key=spec.extra_list_key,
             )
         except (OSError, KeyError, TypeError, ValueError) as e:
             bucket.append(f"Failed to load {spec.label.lower()}: {e}")
@@ -204,7 +229,17 @@ class ReferenceValidator(ValidatorBase):
         return self._load_registry(_ENTITY_REGISTRY_SPEC)
 
     def load_device_registry(self) -> dict[str, Any]:
-        """Load and cache device registry."""
+        """Load and cache device registry.
+
+        A device that Home Assistant split keeps its old id in
+        ``composite_device_id``. That id stays usable, so it is indexed too.
+        """
+        if self._devices is None:
+            devices = self._load_registry(_DEVICE_REGISTRY_SPEC)
+            for device in list(devices.values()):
+                old_id = device.get("composite_device_id")
+                if isinstance(old_id, str):
+                    devices.setdefault(old_id, device)
         return self._load_registry(_DEVICE_REGISTRY_SPEC)
 
     def load_area_registry(self) -> dict[str, Any]:
@@ -234,6 +269,17 @@ class ReferenceValidator(ValidatorBase):
         self._entity_registry_id_mapping_source = source
         return mapping
 
+    @staticmethod
+    def _registered_ids(entities: dict[str, Any]) -> dict[tuple[str, str, str], str]:
+        """Map (domain, platform, unique id) to the registered entity id."""
+        return {
+            (entity_id.split(".", 1)[0], entry["platform"], str(entry["unique_id"])): (
+                entity_id
+            )
+            for entity_id, entry in entities.items()
+            if "platform" in entry and "unique_id" in entry
+        }
+
     _UUID_RE = re.compile(
         r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     )
@@ -248,57 +294,72 @@ class ReferenceValidator(ValidatorBase):
         return is_jinja_template(value)
 
     def _should_skip_id_validation(self, value: str) -> bool:
-        """True if value is an HA tag or Jinja template — skip device/area validation.
+        """True if value is "none", an HA tag or a template — skip device/area checks.
 
         Distinct from ``should_skip_entity_validation``: entity refs also
-        skip UUIDs and special keywords ("all", "none"), but device/area
-        IDs legitimately use UUID format and don't have keyword aliases.
+        skip UUIDs and the keyword "all", but device/area IDs legitimately
+        use UUID format and only accept the keyword "none".
         """
-        return is_dynamic_or_tag(value)
+        return value == "none" or is_dynamic_or_tag(value)
 
     def should_skip_entity_validation(self, value: str) -> bool:
         """Check if entity reference should be skipped during validation."""
         return (
             self._should_skip_id_validation(value)
             or self.is_uuid_format(value)
-            or value in self.SPECIAL_KEYWORDS
+            or value.lower() in self.SPECIAL_KEYWORDS
         )
 
     @staticmethod
-    def _collect_string_values(value: Any, *, skip: Callable[[str], bool]) -> set[str]:
+    def _collect_string_values(
+        value: Any, *, skip: Callable[[str], bool], split: bool = True
+    ) -> set[str]:
         """Flatten *value* (str/list/dict-keys) into a set of strings.
 
-        - str: ``{value}`` if not skipped.
+        - str: its comma-separated parts (whole if not *split*) that are not skipped.
+          Empty parts are kept, so that the check reports them.
         - list: union over items that are non-skipped strings.
-        - dict: union over keys that are non-skipped strings.
+        - dict: union over non-skipped keys with a dot. Entity IDs always have
+          one; the option names of a script field do not.
         """
         out: set[str] = set()
         if isinstance(value, str):
-            if not skip(value):
-                out.add(value)
+            if not is_dynamic_or_tag(value):
+                parts = [p.strip() for p in value.split(",")] if split else [value]
+                out.update(part for part in parts if not skip(part))
         elif isinstance(value, list):
             for item in value:
                 if isinstance(item, str) and not skip(item):
                     out.add(item)
         elif isinstance(value, dict):
             for key in value:
-                if isinstance(key, str) and not skip(key):
+                if isinstance(key, str) and "." in key and not skip(key):
                     out.add(key)
         return out
 
     def extract_entity_references(self, data: Any) -> set[str]:
         """Extract entity references from configuration data."""
-        return self._walk_references(
+        refs = self._walk_references(
             data,
             keys={"entity_id", "entity_ids", "entities"},
             skip=self.should_skip_entity_validation,
             template_callback=self.extract_entities_from_template,
-            skip_keys={"device_id", "device_ids", "area_id", "area_ids"},
         )
+        refs |= self._extract_id_references(
+            data,
+            _OPTIONAL_ENTITY_KEYS,
+            skip=lambda value: not _LITERAL_ENTITY_RE.fullmatch(value.lower()),
+        )
+        # Elsewhere ``zone`` can be a DNS zone such as example.com.
+        refs |= self._extract_id_references(
+            data, {"zone"}, skip=lambda value: not value.lower().startswith("zone.")
+        )
+        return {ref.lower() for ref in refs}
 
     def extract_entities_from_template(self, template: str) -> set[str]:
         """Extract entity references from Jinja2 templates."""
         entities = set()
+        template = _TEMPLATE_COMMENT_RE.sub("", template)
 
         for pattern in _TEMPLATE_PATTERNS:
             for match in pattern.findall(template):
@@ -324,11 +385,9 @@ class ReferenceValidator(ValidatorBase):
         keys: set[str],
         skip: Callable[[str], bool],
         template_callback: Callable[[str], set[str]] | None = None,
-        skip_keys: set[str] | None = None,
     ) -> set[str]:
         """Recursively collect string references from matching configuration keys."""
         refs: set[str] = set()
-        skip_keys = skip_keys or set()
         if isinstance(data, dict):
             children = data.items()
         elif isinstance(data, list):
@@ -338,16 +397,21 @@ class ReferenceValidator(ValidatorBase):
 
         for key, value in children:
             if key in keys:
-                refs.update(self._collect_string_values(value, skip=skip))
+                split = key not in _DEVICE_KEYS | _AREA_KEYS
+                refs.update(self._collect_string_values(value, skip=skip, split=split))
                 if template_callback is not None:
                     if isinstance(value, str) and is_jinja_template(value):
                         refs.update(template_callback(value))
-                    elif isinstance(value, list):
-                        for item in value:
-                            if isinstance(item, str) and is_jinja_template(item):
-                                refs.update(template_callback(item))
-            elif key in skip_keys:
-                continue
+                    else:
+                        # No keys: old members stored inside a scene are not checked.
+                        refs.update(
+                            self._walk_references(
+                                value,
+                                keys=set(),
+                                skip=skip,
+                                template_callback=template_callback,
+                            )
+                        )
             elif (
                 template_callback is not None
                 and isinstance(value, str)
@@ -361,7 +425,6 @@ class ReferenceValidator(ValidatorBase):
                         keys=keys,
                         skip=skip,
                         template_callback=template_callback,
-                        skip_keys=skip_keys,
                     )
                 )
         return refs
@@ -370,7 +433,7 @@ class ReferenceValidator(ValidatorBase):
         """Extract device references from configuration data."""
         return self._extract_id_references(
             data,
-            {"device_id", "device_ids"},
+            _DEVICE_KEYS,
             skip=self._should_skip_id_validation,
         )
 
@@ -378,7 +441,7 @@ class ReferenceValidator(ValidatorBase):
         """Extract area references from configuration data."""
         return self._extract_id_references(
             data,
-            {"area_id", "area_ids"},
+            _AREA_KEYS,
             skip=self._should_skip_id_validation,
         )
 
@@ -403,7 +466,9 @@ class ReferenceValidator(ValidatorBase):
         Skips UUID-format refs (handled by :meth:`_check_registry_uuid_refs`).
         Unknown entities are errors; disabled entities are warnings; hidden
         entities are info; entities found only in restore state get a
-        diagnostic warning but still fail validation.
+        diagnostic warning but still fail validation. Outside the top-level
+        files, an unknown entity is only a warning when a section that the
+        extractor cannot read may define it.
 
         Returns:
             ``True`` when every entity ref resolves (registry, config, or
@@ -435,7 +500,18 @@ class ReferenceValidator(ValidatorBase):
                     "but found in restore state"
                 )
 
-            self.errors.append(f"{file_path}: Unknown entity '{entity_id}'")
+            message = f"{file_path}: Unknown entity '{entity_id}'"
+            registered = self._definitions.renamed_entities.get(entity_id)
+            sources = self._definitions.possible_sources(entity_id)
+            if registered is not None:
+                message += f" (it is registered as '{registered}')"
+            elif sources and file_path.parent != self.config_dir:
+                self.warnings.append(
+                    f"{message}, unless one of these sections defines it: "
+                    f"{', '.join(sources)}"
+                )
+                continue
+            self.errors.append(message)
             all_valid = False
         return all_valid
 
@@ -482,8 +558,8 @@ class ReferenceValidator(ValidatorBase):
     ) -> bool:
         """Validate device references.
 
-        Unknown devices are errors; disabled devices are warnings (but still
-        pass — the device exists).
+        Unknown devices are errors; disabled devices and old ids of split
+        devices are warnings (but still pass — the device exists).
 
         Returns:
             ``True`` when every device ref resolves; ``False`` when any
@@ -494,6 +570,14 @@ class ReferenceValidator(ValidatorBase):
             if device_id not in devices:
                 self.errors.append(f"{file_path}: Unknown device '{device_id}'")
                 all_valid = False
+                continue
+
+            if devices[device_id].get("id", device_id) != device_id:
+                self.warnings.append(
+                    f"{file_path}: Device id '{device_id}' is the old id of a device "
+                    "that Home Assistant has split. Use the id of one of the new "
+                    "devices: event triggers that filter on the old id no longer fire"
+                )
                 continue
 
             if is_entity_disabled(devices[device_id]):
@@ -549,6 +633,8 @@ class ReferenceValidator(ValidatorBase):
         entity_id_mapping = (
             self.get_entity_registry_id_mapping(entities) if entity_registry_ids else {}
         )
+        if not self._definitions.registered_ids:
+            self._definitions.registered_ids = self._registered_ids(entities)
         config_entities = self.get_config_defined_entities()
         restore_entities = self.load_restore_state_entities()
 
@@ -578,6 +664,7 @@ class ReferenceValidator(ValidatorBase):
             self.warnings.append("No YAML files found in config directory")
             return True
 
+        self._definitions.config_files = yaml_files
         all_valid = True
 
         for file_path in yaml_files:

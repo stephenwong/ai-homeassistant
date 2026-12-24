@@ -1,17 +1,17 @@
-#!/usr/bin/env python3
 """Jinja2 template linter for Home Assistant configuration files.
 
 Renders every template string against HA's ``/api/template`` endpoint and
-surfaces failures. Degrades to a brace-balance check when the HA API is
+surfaces failures. Degrades to a Jinja syntax check when the HA API is
 unreachable.
 """
 
 from typing import Any
 
+import jinja2
+
 from tools.common import HARequestError
 from tools.ha.client import HAClient
-from tools.validators._templates import is_jinja_template, template_delimiter_state
-from tools.validators.base import ValidatorBase
+from tools.validators.base import ValidatorBase, is_include_tag
 
 _RUNTIME_NAMES = frozenset(
     {
@@ -27,12 +27,20 @@ _RUNTIME_NAMES = frozenset(
     }
 )
 _SYNTAX_SIGNATURES = (
-    "syntax error",
-    "expected token",
-    "unexpected",
+    "templatesyntaxerror:",
+    "templateassertionerror:",
     "no filter named",
-    "encountered unknown tag",
-    "unrecognized",
+    "no test named",
+    "unexpected keyword argument",
+)
+# Home Assistant never renders these keys of an automation or script entry.
+_ENTRY_KEYS = frozenset({"trigger", "triggers", "sequence", "use_blueprint"})
+_PLAIN_TEXT_KEYS = frozenset({"alias", "description", "fields"})
+# The same marker test as Home Assistant's ``is_template_string``.
+_TEMPLATE_MARKERS = ("{{", "{%", "{#")
+# The Jinja extensions with own tags that Home Assistant loads.
+_OFFLINE_ENV = jinja2.Environment(
+    extensions=["jinja2.ext.loopcontrols", "jinja2.ext.do"]
 )
 
 
@@ -47,16 +55,20 @@ class TemplateValidator(ValidatorBase):
 
     @staticmethod
     def _is_template(s: str) -> bool:
-        return isinstance(s, str) and is_jinja_template(s)
-
-    @staticmethod
-    def _balanced(s: str) -> bool:
-        return template_delimiter_state(s)[1]
+        return isinstance(s, str) and any(m in s for m in _TEMPLATE_MARKERS)
 
     @classmethod
     def _collect(cls, data: Any, path: str, out: list[tuple[str, str]]) -> None:
         if isinstance(data, dict):
+            # Action data may use the same key names, but with a text as value.
+            blocks = [data.get(k) for k in _ENTRY_KEYS]
+            is_entry = any(
+                isinstance(b, dict | list) or is_include_tag(b) for b in blocks
+            )
+            plain = _PLAIN_TEXT_KEYS if is_entry else frozenset()
             for k, v in data.items():
+                if k in plain:
+                    continue
                 cls._collect(v, f"{path}.{k}" if path else str(k), out)
         elif isinstance(data, list):
             for i, item in enumerate(data):
@@ -66,12 +78,18 @@ class TemplateValidator(ValidatorBase):
 
     @staticmethod
     def _render(client: HAClient, template: str) -> tuple[str, str]:
-        try:
-            resp = client.post("/api/template", json={"template": template})
-        except (HARequestError, OSError) as e:
-            return ("network", str(e))
+        """Render *template*. Raises HARequestError if HA accepts no requests."""
+        resp = client.post("/api/template", json={"template": template})
         if resp.status_code == 200:
             return ("ok", resp.text)
+        if resp.status_code == 500:
+            # One bad template, such as ``{% break %}`` outside a loop, does this.
+            return ("unchecked", "Home Assistant returned HTTP 500")
+        if resp.status_code != 400:
+            hint = ", check HA_TOKEN" if resp.status_code in (401, 403) else ""
+            raise HARequestError(
+                f"POST /api/template returned HTTP {resp.status_code}{hint}"
+            )
         try:
             payload = resp.json()
             msg = (
@@ -88,7 +106,7 @@ class TemplateValidator(ValidatorBase):
         found: list[tuple[str, str]] = []
         err_before = len(self.errors)
         for fp, data in self.iter_yaml_payloads():
-            self._collect(data, fp.name, found)
+            self._collect(data, str(fp.relative_to(self.config_dir)), found)
         return found, len(self.errors) == err_before
 
     def _validate_template(
@@ -96,9 +114,11 @@ class TemplateValidator(ValidatorBase):
     ) -> bool:
         """Validate one template, using static checks when HA is offline."""
         if client is None:
-            if not self._balanced(template):
+            try:
+                _OFFLINE_ENV.parse(template)
+            except jinja2.TemplateSyntaxError as e:
                 self.errors.append(
-                    f"{path}: Unbalanced template braces (live check skipped)"
+                    f"{path}: Template syntax error: {e.message} (live check skipped)"
                 )
                 return False
             return True
@@ -106,8 +126,10 @@ class TemplateValidator(ValidatorBase):
         status, detail = self._render(client, template)
         if status == "ok":
             return True
-        if status == "network":
-            self.warnings.append(f"{path}: Template render failed (network): {detail}")
+        if status == "unchecked":
+            self.warnings.append(
+                f"{path}: {detail}. This template got the offline syntax check only"
+            )
             return self._validate_template(None, path, template)
         return self._record_render_error(path, detail)
 
@@ -141,8 +163,18 @@ class TemplateValidator(ValidatorBase):
 
         def _validate_all_with_client(client: HAClient) -> bool:
             ok = True
+            live: HAClient | None = client
             for path, tmpl in candidates:
-                ok = self._validate_template(client, path, tmpl) and ok
+                try:
+                    ok = self._validate_template(live, path, tmpl) and ok
+                except (HARequestError, OSError) as e:
+                    # Do not let this reach _try_live: it would drop ``ok``.
+                    self.warnings.append(
+                        f"{path}: Live template check stopped: {e}. This template "
+                        "and all later ones got the offline syntax check only"
+                    )
+                    live = None
+                    ok = self._validate_template(None, path, tmpl) and ok
             return ok
 
         live_ok = self._try_live("Live template check", _validate_all_with_client)

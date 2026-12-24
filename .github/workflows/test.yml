@@ -45,3 +45,5 @@ jobs:
           python-version-file: ".python-version"
       - run: uv sync --locked
       - run: uv run --locked pytest tests/
+      - name: Check that the tests left no config folder
+        run: test ! -e config

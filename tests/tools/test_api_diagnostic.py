@@ -1,6 +1,9 @@
 """Focused tests for the development API diagnostic guidance."""
 
+import os
+import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -55,6 +58,7 @@ def test_request_centralizes_get_transport_contract():
         "http://ha.example.com:8123/api/states",
         headers={"Authorization": "Bearer secret"},
         timeout=7,
+        auth=diag._keep_token,
     )
 
 
@@ -82,6 +86,7 @@ def test_request_centralizes_post_transport_contract():
         },
         timeout=3,
         json=payload,
+        auth=diag._keep_token,
     )
 
 
@@ -232,3 +237,50 @@ def test_main_returns_failure_when_connection_fails(monkeypatch):
         "tools._dev.api_diagnostic.test_api_connection", lambda *_: False
     )
     assert diag.main() == 1
+
+
+def test_main_rejects_broken_token_without_showing_it(monkeypatch, capsys):
+    monkeypatch.setenv("HA_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HA_TOKEN", "SEC\nRET")
+    assert diag.main() == 1
+    output = capsys.readouterr().out
+    assert "SEC" not in output
+    assert "RET" not in output
+    assert "HA_TOKEN contains a line break" in output
+
+
+def test_template_probe_uses_post():
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url, kwargs.get("json")))
+        if not url.endswith("/api/template"):
+            return Mock(status_code=404, text="not found")
+        response = Mock(status_code=200 if method == "POST" else 405, text="1")
+        response.json.return_value = 1
+        return response
+
+    with patch("tools._dev.api_diagnostic.requests.request", side_effect=fake_request):
+        assert diag.test_api_endpoints("http://ha", "token") == ["/api/template"]
+
+    *others, (_, _, payload) = calls
+    assert "template" in payload
+    assert {method for method, _, _ in others} == {"GET"}
+
+
+@pytest.mark.parametrize(
+    ("arg", "exit_code", "stream"), [("--help", 0, "stdout"), ("--bogus", 2, "stderr")]
+)
+def test_script_reads_its_arguments(arg, exit_code, stream):
+    root = str(Path(diag.__file__).parents[2])
+    env = {**os.environ, "PYTHONPATH": root, "HA_URL": "http://127.0.0.1:9"}
+    result = subprocess.run(
+        [sys.executable, diag.__file__, arg],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == exit_code
+    assert "usage:" in getattr(result, stream)
+    assert "Testing connection to" not in result.stdout + result.stderr

@@ -1,8 +1,11 @@
 """TDD tests for tools/ha/yaml_editor.py — round-trip YAML editing."""
 
+import copy
 from pathlib import Path
 
 import pytest
+import yaml
+from homeassistant.util.yaml import dump
 
 from tools.ha.yaml_editor import ValidationError, YAMLEditor
 
@@ -39,14 +42,13 @@ def test_round_trip_preserves_content(tmp_path):
 
     editor = YAMLEditor(path)
     data = editor.load()
-    original = data.copy()
     editor.dump(data, path)
-    roundtripped = YAMLEditor(path).load()
+    roundtripped = yaml.safe_load(path.read_text(encoding="utf-8"))
 
     assert isinstance(data, list)
     assert len(data) == 1
     assert data[0]["alias"] == "Test Automation"
-    assert roundtripped == original
+    assert roundtripped == yaml.safe_load(yaml_content)
 
 
 def test_round_trip_preserves_comments(tmp_path):
@@ -250,9 +252,9 @@ class TestAddAutomation:
         editor.add_automation(new)
         editor.save()
 
-        reloaded = YAMLEditor(path).load()
+        reloaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert len(reloaded) == 4
-        assert reloaded[-1]["alias"] == "New Automation"
+        assert reloaded[-1] == new
 
     def test_add_to_empty_file(self, tmp_path):
 
@@ -289,7 +291,9 @@ class TestUpdateAutomation:
 
         path = automation_editor.path
         editor = automation_editor
-        editor.update_automation("Evening Scene", {"description": "Updated"})
+        editor.update_automation(
+            "Evening Scene", {"alias": "Evening Scene", "description": "Updated"}
+        )
         editor.save()
 
         reloaded = YAMLEditor(path).load()
@@ -306,6 +310,27 @@ class TestUpdateAutomation:
 
         reloaded = YAMLEditor(path).load()
         assert reloaded[2]["max_exceeded"] == "silent"
+
+    def test_update_of_merged_key_leaves_comment_in_other_entry(self, tmp_path):
+        path = tmp_path / "automations.yaml"
+        source = """\
+- &base
+  alias: A
+  triggers:
+  - trigger: state
+    entity_id: light.a
+  # about the conditions of A
+  conditions: []
+- <<: *base
+  alias: B
+"""
+        _write_yaml(path, source)
+
+        editor = YAMLEditor(path)
+        editor.update_automation("B", {"triggers": []})
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == f"{source}  triggers: []\n"
 
     def test_update_missing_alias_raises(self, automation_editor):
         editor = automation_editor
@@ -354,6 +379,322 @@ class TestRemoveAutomation:
 
         reloaded = YAMLEditor(path).load()
         assert reloaded == []
+
+    @pytest.mark.parametrize(
+        "last", ["conditions: []", "variables: {}", "tags: [a]", "description:"]
+    )
+    @pytest.mark.parametrize("start", ["- ", "- # about B\n  ", "-\n  # about B\n  "])
+    def test_remove_keeps_comment_indented_under_entry_above(
+        self, tmp_path, last, start
+    ):
+        above = f"- alias: A\n  {last}\n  # conditions:\n  # - condition: sun\n"
+        path = tmp_path / "automations.yaml"
+        _write_yaml(path, f"{above}{start}alias: B\n  mode: single\n")
+
+        editor = YAMLEditor(path)
+        editor.remove_automation("B")
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == above
+
+
+class TestCommentsBetweenEntries:
+    """ruamel.yaml keeps the comments above an entry inside the entry before it."""
+
+    @pytest.mark.parametrize(
+        "last",
+        [
+            "mode: single",
+            "mode: single  # note",
+            "triggers:\n  - trigger: sun",
+            "triggers:\n  - {trigger: sun, event: sunset}  # note",
+            "data: {}",
+            "description: |\n    Two\n    lines",
+        ],
+    )
+    @pytest.mark.parametrize("kind", ["automation", "script"])
+    def test_headings_stay_above_their_entries(self, tmp_path, kind, last):
+        start = "- alias: {}" if kind == "automation" else "{}:"
+        entries = {name: f"{start.format(name)}\n  {last}\n" for name in "abc"}
+        source = "".join(f"# about {name}\n{entries[name]}" for name in entries)
+        source += "# - alias: paused\n#   mode: single\n"
+        path = tmp_path / "entries.yaml"
+
+        for name, entry in entries.items():
+            for operation, args, changed in (
+                ("remove", [name], ""),
+                ("update", [name, {"max": 2}], f"{entry}  max: 2\n"),
+            ):
+                _write_yaml(path, source)
+                editor = YAMLEditor(path)
+                getattr(editor, f"{operation}_{kind}")(*args)
+                editor.save()
+                saved = path.read_text(encoding="utf-8")
+                assert saved == source.replace(entry, changed)
+
+    @pytest.mark.parametrize("last", ["trigger: sun", "trigger: state\n    to:"])
+    def test_replaced_list_keeps_the_comment_below_it(self, tmp_path, last):
+        path = tmp_path / "automations.yaml"
+        source = "- alias: A\n  triggers: {}\n  # about the actions\n  actions: []\n"
+        _write_yaml(path, source.format(f"\n  - {last}"))
+
+        editor = YAMLEditor(path)
+        editor.update_automation("A", {"triggers": []})
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == source.format("[]")
+
+    @pytest.mark.parametrize(
+        "value",
+        [" *same", "\n  - *same", "\n  - &x\n    a: 1\n  # about x\n  - *x"],
+    )
+    @pytest.mark.parametrize(
+        ("operation", "args", "changed"),
+        [
+            ("remove", ["C"], ""),
+            (
+                "update",
+                ["C", {"variables": {}}],
+                "- alias: C\n  variables: {}\n",
+            ),
+        ],
+    )
+    def test_edit_of_alias_leaves_the_comment_below_the_anchor(
+        self, tmp_path, operation, args, changed, value
+    ):
+        path = tmp_path / "automations.yaml"
+        source = (
+            "- alias: A\n  variables: &same\n    a: 1\n# about B\n"
+            "- alias: B\n  variables: *same\n"
+        )
+        _write_yaml(path, f"{source}- alias: C\n  variables:{value}\n")
+
+        editor = YAMLEditor(path)
+        getattr(editor, f"{operation}_automation")(*args)
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == source + changed
+
+    @pytest.mark.parametrize(
+        ("kind", "entry", "empty"),
+        [("automation", "- alias: a\n", []), ("script", "a:\n  mode: single\n", {})],
+    )
+    def test_remove_only_entry_keeps_comments(self, tmp_path, kind, entry, empty):
+        path = tmp_path / "entries.yaml"
+        _write_yaml(path, f"# about a\n{entry}# paused\n")
+
+        editor = YAMLEditor(path)
+        getattr(editor, f"remove_{kind}")("a")
+        editor.save()
+
+        text = path.read_text(encoding="utf-8")
+        assert text.startswith("# about a\n# paused\n")
+        assert yaml.safe_load(text) == empty
+
+    def test_comments_at_the_end_survive_several_saves(self, tmp_path):
+        path = tmp_path / "scripts.yaml"
+        source = "# My scripts\na:\n  mode: single\nb:\n  mode: single\n"
+        end = "# paused:\n#   mode: single\n"
+        _write_yaml(path, source + end)
+
+        editor = YAMLEditor(path)
+        for name in "ab":
+            editor.update_script(name, {"mode": "queued"})
+            editor.save()
+        saved = path.read_text(encoding="utf-8")
+        assert saved == source.replace("single", "queued") + end
+
+        for name in "ba":
+            editor.remove_script(name)
+            editor.save()
+        editor.add_script("c", {"mode": "single"})
+        editor.save()
+        saved = path.read_text(encoding="utf-8")
+        assert saved == f"# My scripts\n{end}c:\n  mode: single\n"
+
+    def test_renamed_script_keeps_the_comments_at_its_key(self, tmp_path):
+        path = tmp_path / "scripts.yaml"
+        script = "{}:  # note\n  # about the mode\n  mode: single\n"
+        _write_yaml(path, script.format("a") + "# paused:\n")
+
+        editor = YAMLEditor(path)
+        editor.add_script("b", copy.deepcopy(editor.load()["a"]))
+        editor.remove_script("a")
+        editor.save()
+
+        assert script.format("b") in path.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        ("kind", "args", "expected"),
+        [
+            ("automation", [{"alias": "A"}], [{"alias": "A"}]),
+            ("script", ["a", {"alias": "A"}], {"a": {"alias": "A"}}),
+        ],
+    )
+    def test_add_to_comment_only_file_keeps_comments(
+        self, tmp_path, kind, args, expected
+    ):
+        path = tmp_path / "entries.yaml"
+        comments = "# My notes\n#\n# - alias: paused\n"
+        _write_yaml(path, comments)
+
+        editor = YAMLEditor(path)
+        getattr(editor, f"add_{kind}")(*args)
+        editor.save()
+
+        text = path.read_text(encoding="utf-8")
+        assert text.startswith(comments)
+        assert yaml.safe_load(text) == expected
+
+
+SAVED_BY_HOME_ASSISTANT = dump(
+    [
+        {
+            "alias": "A",
+            "triggers": [{"trigger": "state", "entity_id": ["sun.sun"]}],
+            "conditions": [],
+            "mode": "single",
+        }
+    ]
+)
+INDENTED_LISTS = """\
+  - alias: A
+    triggers:
+      - trigger: state
+        entity_id:
+          - sun.sun
+    conditions: []
+    variables:
+      code: !secret alarm_code
+    mode: single
+"""
+
+
+@pytest.mark.parametrize("source", [SAVED_BY_HOME_ASSISTANT, INDENTED_LISTS])
+def test_update_changes_one_line_only(tmp_path, source):
+    path = tmp_path / "automations.yaml"
+    _write_yaml(path, source)
+
+    editor = YAMLEditor(path)
+    editor.update_automation("A", {"mode": "restart"})
+    editor.save()
+
+    assert path.read_text(encoding="utf-8") == source.replace("single", "restart")
+
+
+def test_save_keeps_long_texts_of_other_entries(tmp_path):
+    """Wrapping at 80 columns changes the value of each of these texts."""
+    path = tmp_path / "automations.yaml"
+    source = r"""- alias: A
+  message: >
+    {% if is_state('binary_sensor.driveway', 'on') %}
+      {{ 'Car in the driveway' if trigger.id == 'Front door camera' else 'Unknown' }}
+    {% endif %}
+  title: "The code of the parcel locker is valid: {{ trigger.payload is search '\\d '}}"
+  variables:
+    a key without quotes that is so long that it needs more than eighty columns or so: 1
+- alias: B
+"""
+    _write_yaml(path, source)
+
+    editor = YAMLEditor(path)
+    editor.update_automation("B", {"mode": "single"})
+    editor.save()
+
+    before, after = yaml.safe_load(source), yaml.safe_load(path.read_text())
+    assert after == [before[0], {"alias": "B", "mode": "single"}]
+
+
+class TestValuesFromTheFile:
+    """Home Assistant reads 10:00 as 600 seconds, but '10:00' as ten hours."""
+
+    SOURCE = """\
+- alias: A
+  actions:
+  - action: light.turn_on  # hallway
+  # wait ten minutes
+  - delay: 10:00
+  - {action: light.turn_off, enabled: off}
+  - wait_for_trigger: []
+    timeout: 10:00
+# about B
+- alias: B
+  actions: []
+"""
+
+    def test_update_quotes_only_new_strings(self, tmp_path):
+        path = tmp_path / "automations.yaml"
+        _write_yaml(path, self.SOURCE)
+
+        editor = YAMLEditor(path)
+        actions = editor.load()[0]["actions"]
+        actions[3]["timeout"] = "1:30"
+        actions.append({"delay": "2:30"})
+        editor.update_automation("A", {"actions": actions})
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == self.SOURCE.replace(
+            "    timeout: 10:00\n", "    timeout: '1:30'\n  - delay: '2:30'\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("last", "change", "changed"),
+        [
+            (
+                "- delay: 5",
+                lambda values: values[-1].update(enabled=False),
+                "- delay: 5\n    enabled: false",
+            ),
+            (
+                "- delay: 5",
+                lambda values: values.insert(0, {"delay": 1}),
+                "- delay: 1\n  - delay: 5",
+            ),
+            ("- 5", lambda values: values.append(6), "- 5\n  - 6"),
+            ("- sun", lambda values: values.insert(0, "moon"), "- moon\n  - sun"),
+        ],
+    )
+    def test_change_inside_a_list_keeps_the_next_heading(
+        self, tmp_path, last, change, changed
+    ):
+        path = tmp_path / "automations.yaml"
+        source = "- alias: A\n  values:\n  {}\n# about B\n- alias: B\n"
+        _write_yaml(path, source.format(last))
+
+        editor = YAMLEditor(path)
+        values = editor.load()[0]["values"]
+        change(values)
+        editor.update_automation("A", {"values": values, "mode": "single"})
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == source.format(
+            f"{changed}\n  mode: single"
+        )
+
+    def test_loaded_texts_are_ordinary_strings(self, tmp_path):
+        """Some YAML and JSON libraries refuse a subclass of str."""
+        path = tmp_path / "automations.yaml"
+        _write_yaml(path, self.SOURCE)
+
+        entry = YAMLEditor(path).load()[1]
+
+        assert yaml.safe_dump(dict(entry, actions=0)) == "actions: 0\nalias: B\n"
+
+    def test_added_copy_keeps_values_and_comments(self, tmp_path):
+        path = tmp_path / "automations.yaml"
+        _write_yaml(path, self.SOURCE)
+
+        editor = YAMLEditor(path)
+        entry = copy.deepcopy(editor.load()[0])
+        entry["alias"] = "C"
+        editor.remove_automation("A")
+        editor.add_automation(entry)
+        editor.save()
+
+        source_a, source_b = self.SOURCE.split("# about B\n")
+        assert path.read_text(encoding="utf-8").startswith(
+            f"# about B\n{source_b}{source_a.replace('alias: A', 'alias: C')}"
+        )
 
 
 class TestSaveInPlace:
@@ -612,6 +953,18 @@ class TestDictHelpers:
         reloaded = YAMLEditor(path).load()
         assert "evening_scene" not in reloaded
         assert "morning_routine" in reloaded
+
+    def test_remove_script_keeps_comment_indented_under_script_above(self, tmp_path):
+        path = tmp_path / "scripts.yaml"
+        above = "a:\n  sequence: []\n  # mode: queued\n"
+        below = "c:\n  sequence: []\n"
+        _write_yaml(path, f"{above}b:\n  # about b\n  sequence: []\n{below}")
+
+        editor = YAMLEditor(path)
+        editor.remove_script("b")
+        editor.save()
+
+        assert path.read_text(encoding="utf-8") == above + below
 
     def test_remove_script_missing_key_raises(self, scripts_editor):
         editor = scripts_editor

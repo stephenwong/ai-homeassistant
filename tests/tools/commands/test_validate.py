@@ -1,14 +1,25 @@
 """Tests for tools/commands/validate.py — in-process validator runner."""
 
 import hashlib
+import inspect
 import json
+import shutil
 from argparse import Namespace
+from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from tests.helpers import parse_command_args
+import pytest
+
+from tests.helpers import make_response, parse_command_args, write_yaml
+from tools.cache import cache_path
 from tools.commands import validate
 from tools.commands.validate import ValidatorResult, _run_one, run, run_validators
+from tools.ha.client import HAClient, HARequestError
+from tools.validators.base import ValidatorBase
+from tools.validators.duplicate_ids import DuplicateIDValidator
+from tools.validators.references import ReferenceValidator
+from tools.validators.templates import TemplateValidator
 from tools.validators.yaml import YAMLValidator
 
 _FAKE_VALIDATOR_SOURCE = "class YAMLValidator:\n    pass"
@@ -47,6 +58,31 @@ class TestValidatorResult:
         assert r.cached is True
 
 
+class TestCacheKey:
+    @pytest.mark.parametrize(
+        ("cls", "name"),
+        [
+            (YAMLValidator, "packages/hall.yaml"),
+            (ReferenceValidator, "packages/hall.yaml"),
+            (DuplicateIDValidator, "packages/hall.yaml"),
+            (YAMLValidator, "packages/[old] hall.yaml"),
+            (YAMLValidator, "blueprints/automation/me/motion.yaml"),
+        ],
+    )
+    def test_edit_in_a_subfolder_changes_the_key(self, config_dir, cls, name):
+        (config_dir / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include_dir_named packages\n"
+        )
+        path = config_dir / name
+        path.parent.mkdir(parents=True)
+        path.write_text("a: 1\n")
+        before = validate._cache_key(cls(str(config_dir)), cls)
+        assert before is not None
+        assert validate._cache_key(cls(str(config_dir)), cls) == before
+        path.write_text("a: 2\n")
+        assert validate._cache_key(cls(str(config_dir)), cls) != before
+
+
 class TestRunOne:
     def test_validator_duration_uses_perf_counter(self, config_dir, monkeypatch):
         ticks = iter((10.0, 11.0))
@@ -83,32 +119,32 @@ class TestRunOne:
         )
         assert result.passed is False
 
-    def test_validator_exception_caught(self):
+    def test_validator_exception_caught(self, config_dir):
         """If a validator raises unexpectedly, it's captured as a failure."""
         from tools.validators.yaml import YAMLValidator
 
         with patch.object(
             YAMLValidator, "validate_all", side_effect=RuntimeError("boom")
         ):
-            result = _run_one(YAMLValidator, "YAML", "config", quiet=True, force=True)
+            result = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=True)
         assert result.passed is False
         assert "Failed to run validator" in result.stderr
         assert "boom" in result.stderr
 
-    def test_system_exit_zero_treated_as_success(self):
+    def test_system_exit_zero_treated_as_success(self, config_dir):
         """A validator that raises SystemExit(0) passes with empty stderr."""
         from tools.validators.yaml import YAMLValidator
 
         with patch.object(YAMLValidator, "validate_all", side_effect=SystemExit(0)):
-            result = _run_one(YAMLValidator, "YAML", "config", quiet=True, force=True)
+            result = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=True)
         assert result.passed is True
         assert result.stderr == ""
 
-    def test_system_exit_nonzero_treated_as_failure(self):
+    def test_system_exit_nonzero_treated_as_failure(self, config_dir):
         from tools.validators.yaml import YAMLValidator
 
         with patch.object(YAMLValidator, "validate_all", side_effect=SystemExit(1)):
-            result = _run_one(YAMLValidator, "YAML", "config", quiet=True, force=True)
+            result = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=True)
         assert result.passed is False
         assert "Validator raised SystemExit(1)" in result.stderr
 
@@ -190,8 +226,8 @@ class TestRunOne:
                 return_value=("abc123", True),
             ),
             patch(
-                "tools.commands.validate.inspect.getsource",
-                return_value=_FAKE_VALIDATOR_SOURCE,
+                "tools.commands.validate._validator_source_hash",
+                return_value=_fake_source_hash(),
             ),
             patch(
                 "tools.commands.validate.load_cache",
@@ -216,8 +252,8 @@ class TestRunOne:
                 return_value=("abc123", True),
             ),
             patch(
-                "tools.commands.validate.inspect.getsource",
-                return_value=_FAKE_VALIDATOR_SOURCE,
+                "tools.commands.validate._validator_source_hash",
+                return_value=_fake_source_hash(),
             ),
             patch(
                 "tools.commands.validate.load_cache",
@@ -264,8 +300,16 @@ class TestRunOne:
                 return_value=("abc", True),
             ),
             patch(
+                "tools.commands.validate._validator_source_hash",
+                return_value=_fake_source_hash(),
+            ),
+            patch(
                 "tools.commands.validate.load_cache",
-                return_value={"hash": "abc", "passed": False, "duration": 0.1},
+                return_value={
+                    "hash": f"abc:{_fake_source_hash()}",
+                    "passed": True,
+                    "duration": 0.1,
+                },
             ),
         ):
             result = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=True)
@@ -297,8 +341,8 @@ class TestRunOne:
                 return_value=(file_hash, True),
             ),
             patch(
-                "tools.commands.validate.inspect.getsource",
-                return_value=_FAKE_VALIDATOR_SOURCE,
+                "tools.commands.validate._validator_source_hash",
+                return_value=_fake_source_hash(),
             ),
             patch("tools.commands.validate.load_cache", return_value=None),
             patch("tools.commands.validate.save_cache") as mock_save,
@@ -428,6 +472,70 @@ class TestRunOne:
         result = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
         assert result.cached is False
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "common.py",
+            "validators/_storage.py",
+            "validators/_templates.py",
+            "validators/entity_definitions.py",
+            "validators/references.py",
+        ],
+    )
+    def test_edit_in_shared_checking_code_invalidates_cache(
+        self, config_dir, monkeypatch, name
+    ):
+        """Code outside the validator classes also decides what is an error."""
+        getfile = inspect.getfile
+        tools = Path(getfile(ValidatorBase)).parents[1]
+        copy = config_dir / "tools"
+        shutil.copytree(tools / "validators", copy / "validators")
+        shutil.copy(tools / "common.py", copy)
+        monkeypatch.setattr(
+            inspect,
+            "getfile",
+            lambda obj: (
+                str(copy / "validators/base.py")
+                if obj is ValidatorBase
+                else getfile(obj)
+            ),
+        )
+        _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
+        same = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
+        assert same.cached is True
+
+        with (copy / name).open("a") as source:
+            source.write("# stricter\n")
+        edited = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
+        assert edited.cached is False
+
+    def test_failed_run_removes_the_stored_pass(self, config_dir, monkeypatch):
+        _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
+        stored = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
+        assert stored.cached is True
+
+        monkeypatch.setattr(YAMLValidator, "validate_all", lambda _self: False)
+        _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=True)
+        result = _run_one(YAMLValidator, "YAML", config_dir, quiet=True, force=False)
+        assert result.cached is False
+        assert result.passed is False
+
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_pass_is_stored_only_for_unchanged_files(self, config_dir, edited):
+        """The validator may have read another text than the one that was hashed."""
+        path = config_dir / "scripts.yaml"
+        path.write_text("broken")
+
+        class SmallValidator(ValidatorBase):
+            def _validate(self):
+                if edited:
+                    path.write_text("fixed")
+                return True
+
+        result = _run_one(SmallValidator, "Small", config_dir, quiet=True, force=False)
+        assert result.passed is True
+        assert cache_path(config_dir, "SmallValidator").exists() is not edited
+
     def test_save_cache_failure_does_not_crash(self, config_dir):
         """If saving cache throws, validation result is still returned."""
         from tools.validators.yaml import YAMLValidator
@@ -523,6 +631,10 @@ class TestRunValidators:
         # All should be non-cached first time (force=True)
         for r in results1:
             assert r.cached is False
+
+        # --force must ignore the records that the first run saved
+        forced = run_validators(config_dir, quiet=True, force=True)
+        assert not any(r.cached for r in forced)
 
         results2 = run_validators(config_dir, quiet=True, force=False)
         # Without --force, unchanged files should yield cache hits
@@ -654,15 +766,57 @@ class TestRun:
         assert "FAIL" in out
         assert "broke" in err
 
+    def test_summary_shows_warnings_and_skipped_checks(self, config_dir, capsys):
+        notes = [f"WARN: w{i}" for i in range(8)]
+        notes += ["INFO: Live service check skipped: HTTP 401", "INFO: 3 automations"]
+        with patch(
+            "tools.commands.validate.run_validators",
+            return_value=[
+                ValidatorResult(
+                    description="V1", passed=True, stderr="\n".join(notes), duration=0.1
+                )
+            ],
+        ):
+            assert run(self._args(config_dir, summary=True)) == 0
+        out, err = capsys.readouterr()
+        assert "WARN: w4" in err
+        assert "WARN: w5" not in err
+        assert "3 more warnings" in err
+        assert "Live service check skipped: HTTP 401" in err
+        assert "3 automations" not in err
+        assert "WARN" not in out
+
+    def test_summary_shows_that_the_live_check_stopped(
+        self, config_dir, capsys, monkeypatch
+    ):
+        """It is the last warning, and only the first five are printed."""
+        messages = [f"{{{{ trigger.x{i} }}}}" for i in range(9)]
+        write_yaml(config_dir, [{"message": m} for m in messages])
+        undefined = make_response({"message": "'trigger' is undefined"}, status=400)
+        client = MagicMock(spec=HAClient)
+        client.post.side_effect = [undefined] * 7 + [HARequestError("timed out")]
+        monkeypatch.setattr(HAClient, "from_env", lambda: client)
+        monkeypatch.setattr(validate, "_VALIDATORS", [(TemplateValidator, "V1")])
+
+        assert run(self._args(config_dir, summary=True)) == 0
+        err = capsys.readouterr().err
+        assert "Live template check stopped: timed out" in err
+        assert "3 more warnings" in err
+
     def test_quiet_suppresses_pass_output(self, config_dir, capsys):
         with patch(
             "tools.commands.validate.run_validators",
-            return_value=[ValidatorResult(description="V1", passed=True, duration=0.1)],
+            return_value=[
+                ValidatorResult(
+                    description="V1", passed=True, stderr="WARN: w", duration=0.1
+                )
+            ],
         ):
             run(self._args(config_dir, quiet=True))
-        out = capsys.readouterr().out
+        out, err = capsys.readouterr()
         assert "Running all validators" not in out
         assert "TEST SUMMARY" not in out
+        assert err == ""
 
     @patch("tools.common._is_tty", return_value=True)
     def test_non_quiet_prints_banner_and_summary(self, _, config_dir, capsys):
@@ -710,7 +864,8 @@ class TestRun:
         out, err = capsys.readouterr()
         assert "cache ignored" in err
 
-    def test_passes_force_to_run_validators(self, config_dir):
+    @patch("tools.common._is_tty", return_value=False)
+    def test_passes_force_to_run_validators(self, _, config_dir):
         with patch(
             "tools.commands.validate.run_validators",
             return_value=[ValidatorResult(description="V1", passed=True, duration=0.1)],

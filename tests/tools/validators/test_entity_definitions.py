@@ -1,11 +1,16 @@
 """Unit tests for EntityDefinitionExtractor."""
 
 import json
+from pathlib import Path
 
+import homeassistant.components
 import pytest
+from homeassistant.components.template.const import PLATFORMS
+from homeassistant.const import Platform
 
 from tools.validators.entity_definitions import (
     _INPUT_HELPER_DOMAINS,
+    _SECTIONS_WITHOUT_ENTITIES,
     _TEMPLATE_ENTITY_DOMAINS,
     EntityDefinitionExtractor,
 )
@@ -110,7 +115,8 @@ def test_extracts_template_dict_entities(tmp_path, extractor):
     assert "sensor.dict_template" in entities
 
 
-def test_extracts_platform_template_sensor(tmp_path, extractor):
+def test_ignores_platform_template_sensor(tmp_path, extractor):
+    """Home Assistant no longer creates entities from this form."""
     (tmp_path / "configuration.yaml").write_text(
         "sensor:\n"
         "  - platform: template\n"
@@ -119,7 +125,7 @@ def test_extracts_platform_template_sensor(tmp_path, extractor):
         "        value_template: '{{ 42 }}'\n"
     )
     entities = extractor.get_config_defined_entities()
-    assert "sensor.custom_temp" in entities
+    assert "sensor.custom_temp" not in entities
 
 
 def test_extracts_automation_entity_from_alias(tmp_path, extractor):
@@ -134,14 +140,14 @@ def test_extracts_automation_entity_from_alias(tmp_path, extractor):
     assert "automation.morning_lights" in entities
 
 
-def test_automation_id_fallback(tmp_path, extractor):
+def test_automation_without_alias_is_not_named_after_its_id(tmp_path, extractor):
     (tmp_path / "automations.yaml").write_text(
         "- id: backup_lights\n"
         "  trigger:\n    platform: time\n"
         "  action:\n    service: test\n"
     )
     entities = extractor.get_config_defined_entities()
-    assert "automation.backup_lights" in entities
+    assert "automation.backup_lights" not in entities
 
 
 def test_automation_empty_alias_and_id_skipped(tmp_path, extractor):
@@ -382,8 +388,26 @@ class TestMakeEntityId:
     def test_returns_none_for_empty_name(self):
         assert EntityDefinitionExtractor._make_entity_id("scene", "") is None
 
-    def test_returns_none_for_punctuation_only_name(self):
-        assert EntityDefinitionExtractor._make_entity_id("scene", "!!!") is None
+    def test_returns_unknown_for_punctuation_only_name(self):
+        assert (
+            EntityDefinitionExtractor._make_entity_id("scene", "!!!") == "scene.unknown"
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "object_id"),
+        [
+            ("Café", "cafe"),
+            ("Office CO₂", "office_co2"),
+            ("Lizzie\u2019s room", "lizzies_room"),
+            ("Temp °C", "temp_degc"),
+            ("1,000 lux", "1000_lux"),
+        ],
+    )
+    def test_slug_matches_home_assistant(self, name, object_id):
+        assert (
+            EntityDefinitionExtractor._make_entity_id("sensor", name)
+            == f"sensor.{object_id}"
+        )
 
     def test_explicit_id_overrides_name(self):
         assert (
@@ -470,10 +494,15 @@ def test_input_helper_domain_constants_match_ha_set():
 
 def test_template_entity_domain_constants_match_extracted_set():
     """Pin the canonical HA template-entity set so a HA-release update is loud."""
-    assert "sensor" in _TEMPLATE_ENTITY_DOMAINS
-    assert "binary_sensor" in _TEMPLATE_ENTITY_DOMAINS
-    assert "weather" in _TEMPLATE_ENTITY_DOMAINS
-    assert len(_TEMPLATE_ENTITY_DOMAINS) == 17
+    assert set(_TEMPLATE_ENTITY_DOMAINS) == {p.value for p in PLATFORMS}
+
+
+@pytest.mark.parametrize("section", _SECTIONS_WITHOUT_ENTITIES)
+def test_section_without_entities_has_no_entity_platform(section):
+    """A Home Assistant release that adds one must be loud."""
+    folder = Path(homeassistant.components.__path__[0]) / section
+    assert folder.is_dir()
+    assert not [p for p in Platform if (folder / f"{p}.py").exists()]
 
 
 def test_automation_with_both_alias_and_id_uses_alias(tmp_path):
@@ -504,7 +533,7 @@ def test_missing_automations_yaml_is_silent_skip(tmp_path):
             "alias",
             "automations.yaml",
             "- alias: Morning Lights\n- id: id_only\n- alias: '!!!'\n- invalid\n",
-            {"automation.morning_lights", "automation.id_only"},
+            {"automation.morning_lights", "automation.unknown"},
         ),
         (
             "scene",
@@ -512,7 +541,7 @@ def test_missing_automations_yaml_is_silent_skip(tmp_path):
             "name",
             "scenes.yaml",
             "- name: Evening Mode!!\n- name: '!!!'\n- invalid\n",
-            {"scene.evening_mode"},
+            {"scene.evening_mode", "scene.unknown"},
         ),
     ],
     ids=["automation", "scene"],
@@ -532,7 +561,6 @@ def test_named_entity_include_and_file_fallback_match(
         "config_key": config_key,
         "name_field": name_field,
         "file_name": file_name,
-        "allow_id_fallback": domain == "automation",
     }
     included = EntityDefinitionExtractor(
         include_root, include_root / ".storage", [], []
@@ -559,7 +587,6 @@ def test_missing_explicit_include_does_not_fall_back_to_sidecar(tmp_path, extrac
         config_key="automation",
         name_field="alias",
         file_name="automations.yaml",
-        allow_id_fallback=True,
     )
 
     assert result == set()
@@ -660,3 +687,199 @@ def test_resolve_include_handles_unicode_decode_error(tmp_path):
     result = extractor._resolve_include("!include_dir_named packages")
     assert result == {}
     assert any("Failed to extract entity definitions" in w for w in warnings)
+
+
+_SECTIONS = [
+    ("group", "downstairs:\n  entities: []\n", "group.downstairs"),
+    ("input_boolean", "guest:\n  name: Guest\n", "input_boolean.guest"),
+    ("template", "- sensor:\n  - name: Feels\n    state: '1'\n", "sensor.feels"),
+    ("zone", "- name: School\n  latitude: 1\n  longitude: 1\n", "zone.school"),
+]
+
+
+@pytest.mark.parametrize("form", ["inline", "file", "directory"])
+@pytest.mark.parametrize(("section", "body", "entity_id"), _SECTIONS)
+def test_included_section_matches_inline_section(
+    tmp_path, extractor, form, section, body, entity_id
+):
+    folder = tmp_path / "defs"
+    folder.mkdir()
+    (folder / "one.yaml").write_text(body)
+    merge = "merge_list" if body.startswith("-") else "merge_named"
+    value = {
+        "inline": "\n" + "".join(f"  {line}\n" for line in body.splitlines()),
+        "file": " !include defs/one.yaml\n",
+        "directory": f" !include_dir_{merge} defs\n",
+    }[form]
+    (tmp_path / "configuration.yaml").write_text(f"{section}:{value}")
+    assert extractor.get_config_defined_entities() == {
+        *extractor.BUILTIN_ENTITIES,
+        entity_id,
+    }
+    assert extractor.warnings == []
+
+
+def test_include_inside_template_section(tmp_path, extractor):
+    (tmp_path / "sensors.yaml").write_text("- name: Feels\n  state: '1'\n")
+    (tmp_path / "configuration.yaml").write_text(
+        "template:\n  - sensor: !include sensors.yaml\n"
+    )
+    assert "sensor.feels" in extractor.get_config_defined_entities()
+
+
+@pytest.mark.parametrize("in_package", [False, True])
+def test_labelled_sections(tmp_path, extractor, in_package):
+    body = (
+        "automation ui:\n  - alias: First\n"
+        "automation manual:\n  - alias: Second\n"
+        "script ui:\n  first: {}\n"
+        "script manual:\n  second: {}\n"
+        "scene ui:\n  - name: First\n"
+        "scene manual:\n  - name: Second\n"
+        "template:\n  - sensor: {name: First}\n"
+        "template manual:\n  - sensor: {name: Second}\n"
+        "input_boolean manual:\n  ignored: {}\n"
+        "group manual:\n  ignored: {}\n"
+    )
+    if in_package:
+        (tmp_path / "pkg.yaml").write_text(body)
+        body = "homeassistant:\n  packages:\n    pkg: !include pkg.yaml\n"
+    (tmp_path / "configuration.yaml").write_text(body)
+    assert extractor.get_config_defined_entities() == {
+        *extractor.BUILTIN_ENTITIES,
+        *(
+            f"{domain}.{name}"
+            for domain in ("automation", "script", "scene", "sensor")
+            for name in ("first", "second")
+        ),
+    }
+
+
+def test_package_layouts(tmp_path, extractor):
+    files = {
+        "configuration.yaml": (
+            "homeassistant:\n  packages: !include_dir_named packages\n"
+        ),
+        "packages/house/guests.yaml": "input_boolean:\n  guest: {}\n",
+        "packages/pool.yaml": "zone:\n  - name: Pool\n",
+        "packages/night.yaml": "script: !include ../parts/s.yaml\n",
+        "parts/s.yaml": "night: {}\n",
+        "packages/.old/hidden.yaml": "input_boolean:\n  hidden: {}\n",
+        "packages/secrets.yaml": "input_boolean:\n  secret: {}\n",
+    }
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    assert extractor.get_config_defined_entities() == {
+        *extractor.BUILTIN_ENTITIES,
+        "input_boolean.guest",
+        "zone.pool",
+        "script.night",
+    }
+
+
+def test_package_with_its_own_include(tmp_path, extractor):
+    (tmp_path / "guests.yaml").write_text("input_boolean:\n  guest: {}\n")
+    (tmp_path / "configuration.yaml").write_text(
+        "homeassistant:\n  packages:\n    guests: !include guests.yaml\n"
+    )
+    assert "input_boolean.guest" in extractor.get_config_defined_entities()
+
+
+def test_relative_include_outside_config_dir_is_rejected(tmp_path, extractor):
+    (tmp_path.parent / "outside_script.yaml").write_text("night: {}\n")
+    (tmp_path / "packages").mkdir()
+    (tmp_path / "packages" / "night.yaml").write_text(
+        "script: !include ../../outside_script.yaml\n"
+    )
+    (tmp_path / "configuration.yaml").write_text(
+        "homeassistant:\n  packages: !include_dir_named packages\n"
+    )
+    assert "script.night" not in extractor.get_config_defined_entities()
+    assert any("outside the config directory" in w for w in extractor.warnings)
+
+
+@pytest.mark.parametrize(
+    ("files", "entity_id"),
+    [
+        (
+            {
+                "configuration.yaml": "automation:\n  - !include parts/a.yaml\n",
+                "parts/a.yaml": "alias: First\n",
+            },
+            "automation.first",
+        ),
+        (
+            {
+                "configuration.yaml": "template:\n  - !include parts/a.yaml\n",
+                "parts/a.yaml": "sensor:\n  - !include b.yaml\n",
+                "parts/b.yaml": "name: Raw\n",
+            },
+            "sensor.raw",
+        ),
+        (
+            {
+                "configuration.yaml": "homeassistant: !include parts/ha.yaml\n",
+                "parts/ha.yaml": "packages: !include_dir_named pkg\n",
+                "parts/pkg/a.yaml": "group:\n  hall: {}\n",
+            },
+            "group.hall",
+        ),
+        (
+            {
+                "configuration.yaml": "automation: !include automations.yaml\n",
+                "automations.yaml": "!include_dir_merge_list parts\n",
+                "parts/a.yaml": "- alias: First\n",
+            },
+            "automation.first",
+        ),
+    ],
+    ids=["list item", "nested list item", "homeassistant", "whole file"],
+)
+def test_include_positions(tmp_path, extractor, files, entity_id):
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    assert entity_id in extractor.get_config_defined_entities()
+    assert extractor.warnings == []
+
+
+def test_file_that_includes_itself(tmp_path, extractor):
+    (tmp_path / "configuration.yaml").write_text("automation: !include a.yaml\n")
+    (tmp_path / "a.yaml").write_text("!include a.yaml\n")
+    assert extractor.get_config_defined_entities() == extractor.BUILTIN_ENTITIES
+
+
+def test_extracts_alert(tmp_path, extractor):
+    (tmp_path / "configuration.yaml").write_text(
+        "alert:\n  level_high:\n    name: Level high\n"
+    )
+    assert "alert.level_high" in extractor.get_config_defined_entities()
+
+
+@pytest.mark.parametrize(
+    ("domain", "platform"),
+    [
+        ("sensor", "min_max"),
+        ("sensor", "statistics"),
+        ("binary_sensor", "threshold"),
+        ("light", "group"),
+        ("climate", "generic_thermostat"),
+        ("cover", "group"),
+    ],
+)
+def test_extracts_named_yaml_platform(tmp_path, extractor, domain, platform):
+    (tmp_path / "configuration.yaml").write_text(
+        f"{domain}:\n  - platform: {platform}\n    name: Upstairs total\n"
+    )
+    assert f"{domain}.upstairs_total" in extractor.get_config_defined_entities()
+
+
+def test_runtime_scene_search_ends_on_a_recursive_anchor(tmp_path, extractor):
+    (tmp_path / "scripts.yaml").write_text(
+        "save: &save\n  again: *save\n  sequence:\n"
+        "    - action: scene.create\n      data: {scene_id: before}\n"
+    )
+    assert "scene.before" in extractor.get_config_defined_entities()

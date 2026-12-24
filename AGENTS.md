@@ -29,12 +29,13 @@ This repository manages Home Assistant configuration files with automated valida
 - `tools/cache.py`, `tools/common.py` — Caching; shared utilities (`common.py` re-exports from `validators/base.py`, defines `positive_int`/`non_negative_int` argparse types)
 - `tools/output_shape.py` — Shared JSON output-shaping (`apply_output_shape()` for --first/--pick/--max-chars)
 - `tools/format_yaml.py` — Atomic YAML formatting helper used by `make format-yaml`
+- `tools/check_frigate_config.py` — Checks in `make validate` that `frigate/config.yml` is YAML that Frigate can read. It does not find wrong Frigate option names; for those, Frigate has its own `--validate-config` command.
 - `tools/_dev/api_diagnostic.py`, `tools/_dev/fix_entity_registry.py` — Dev-only (archived, excluded from lint/wheel)
 - `tests/conftest.py` — Shared fixtures (`config_dir`, `_stub_load_env_file`)
 
 ## Environment Setup
 
-Configure `.env` (copy from `.env.example`) for repository tools: `HA_TOKEN`, `HA_URL`, `HA_HOST`, `HA_MCP_URL`. AI agent harnesses (OpenCode and Antigravity) resolve the MCP URL from the ignored `.ha-mcp-url` file (fallback: `HA_MCP_URL` in `.env`).
+Configure `.env` (copy from `.env.example`) for repository tools: `HA_TOKEN`, `HA_URL`, `HA_HOST`, `HA_MCP_URL`. AI agent harnesses (OpenCode and Antigravity) resolve the MCP URL from the ignored `.ha-mcp-url` file (fallback for the Antigravity bridge only: `HA_MCP_URL` in `.env`).
 
 ## Commands
 
@@ -130,11 +131,12 @@ uv run python tools/ha_cli.py trace automation.outside_downlights_startup_off  #
 uv run python tools/ha_cli.py trace --first 5                         # first 5 traces only (after dedupe in summary)
 uv run python tools/ha_cli.py trace automation.foo --pretty           # pretty-print trace
 ```
-Summary mode without `--pretty` dedupes by item_id (keeps most-recent run), adds `runs` field when N>1. Single-entity traces strip `config`/`blueprint_inputs` plus all nested `.attributes` from `changed_variables` entity-state dicts. `--max-chars` is enforced on single-entity dicts by dropping the largest trace step keys (with `_truncated`/`dropped_steps`/`kept_steps` markers and stderr notice).
+Summary mode without `--pretty` dedupes by item_id (keeps most-recent run), adds `runs` field when N>1, and marks automations that only have evaluations that did not fire with `not_triggered`. Fields named in `--pick` are kept. Single-entity traces strip `config`/`blueprint_inputs` plus all nested `.attributes` from `changed_variables` entity-state dicts. `--max-chars` is enforced on single-entity dicts by dropping the largest trace step keys (with `_truncated`/`dropped_steps`/`kept_steps` markers and stderr notice), or whole fields when `--pick` leaves out `trace`. A single trace has no default limit with `--pretty` or when `--pick` names `config` or `blueprint_inputs`; an explicit limit always applies.
 
 ### Compact Output (--summary)
 
 Auto-detected when stdout is not a TTY (agents, pipes). `--summary` forces on, `--no-summary` forces off.
+`validate` also prints skipped checks and the first five warnings of each passing validator, on stderr. With `default_config:`, a warning such as `Integration error: default_config - Requirements for zeroconf not found` is expected on every run: the package cannot be installed locally, so that integration stays unchecked.
 Curl summary mode: suppresses informational stderr warnings (data-ignored, pretty-no-effect, overcount notes).
 
 ```
@@ -148,13 +150,16 @@ PASSED 7/7 (9.69s)    FAILED 6/7 (5.02s)
 
 ### Validator Caching
 
-SHA256-hash cache in `config/.cache/validators/<ClassName>.json`. Cache keys combine dependent-file content with the concrete validator and shared `ValidatorBase` implementation source. File-backed validators use cache; live and time-sensitive validators declare no file dependencies and always re-run. Unreadable matched dependencies and malformed cache records are cache misses. `validate --force` re-runs all. Failures always re-run. Clear with `rm -rf config/.cache/validators/`.
+SHA256-hash cache in `config/.cache/validators/<ClassName>.json`. Cache keys combine dependent-file content with the source of all files in `tools/validators/` and `tools/common.py`. File-backed validators use cache; live and time-sensitive validators declare no file dependencies and always re-run. Unreadable matched dependencies and malformed cache records are cache misses. `validate --force` re-runs all. Failures always re-run. Clear with `rm -rf config/.cache/validators/`.
 
 ### YAML Editing (ha_cli edit)
 
 **Prefer `ha_cli edit`** — round-trip YAML via `ruamel.yaml`, preserves comments/formatting.
 Edit diagnostics distinguish a missing target (`file not found`), an execution-time
 read failure (`could not read`), and invalid YAML (`could not parse`).
+`ha_cli edit` (`could not write`) and `make format-yaml` (`file left unchanged`) refuse a
+file if `ruamel.yaml` would lose one of its comments. Move the comment that the message names,
+for example from above `---` to below it, or to its own line above the key or list item. Then retry.
 ```bash
 uv run python tools/ha_cli.py edit automations                  # list aliases
 uv run python tools/ha_cli.py edit automations "Turn on Alarm"  # show one
@@ -184,12 +189,12 @@ from tools.validators.entity_definitions import EntityDefinitionExtractor
 
 88+ MCP tools for natural-language HA control. `home-assistant-best-practices` skill triggers on automation/script/dashboard work.
 
-**Setup:** Install addon from `https://github.com/homeassistant-ai/ha-mcp`, copy MCP URL from logs (`http://<ip>:9583/private_<token>`), and place it in the local `.ha-mcp-url` file (or set `HA_MCP_URL` in `.env`).
+**Setup:** Install addon from `https://github.com/homeassistant-ai/ha-mcp`, copy MCP URL from logs (`http://<ip>:9583/private_<token>`), and place it in the local `.ha-mcp-url` file.
 
 **Dual Harness Integration:**
 - **OpenCode**: Reads the URL from `.ha-mcp-url` via `opencode.json` (`"url": "{file:.ha-mcp-url}"`).
 - **Antigravity (`agy` / IDE)**: Connects via `.agents/mcp_config.json` running `tools.ha_mcp_bridge`, which dynamically resolves `.ha-mcp-url` (or `.env`) at runtime and proxies stdio JSON-RPC to HA's SSE stream.
-- **Single source of truth:** Editing `.ha-mcp-url` (or `.env`) updates both OpenCode and Antigravity immediately without manual reconfiguration.
+- **Single source of truth:** Edit `.ha-mcp-url` to change the URL for both OpenCode and Antigravity, then restart the client, because the bridge reads the file only once at start. The clients use `HA_MCP_URL` in `.env` only as a fallback for the bridge when `.ha-mcp-url` is missing or empty. But `setup-mac.sh` and `setup-windows.bat` copy a real address from `.env` over `.ha-mcp-url`, and delete the file if the variable is missing or invalid, so update `.env` too before running them again.
 
 **Tool selection:** see the decision matrix above. MCP wins for discovery/state-reads/traces; `ha_cli` wins for edits/validation/deploy/raw-REST.
 
@@ -218,7 +223,7 @@ from tools.validators.entity_definitions import EntityDefinitionExtractor
 - **Shared CLI UX helpers (`tools/common.py`):** `status_line()` is the single validator PASS/FAIL formatter (used by both `validate` and `stale-sensors`); `add_pretty_arg()` owns `--pretty`; `add_output_shape_args()`/`add_summary_args()` own the token-reduction flags. Do not re-declare these flags per subcommand — divergence is the failure mode this prevents.
 - **Single entity-ID validator:** `tools/common.is_valid_entity_id()` is the one implementation; `entity_definitions.py` imports it rather than re-implementing the regex.
 - **Do not re-add `_atomic_replace`:** the compat alias was removed; call `atomic_replace()` directly.
-- **`load_env_file()` in tests:** Reads `.env` only for variables not already present, but patch it to prevent file-based test leakage when environment isolation matters. Patch `tools.ha.client.load_env_file` (and `tools.validators.stale_sensors.load_env_file` if testing stale sensors); the autouse `_stub_load_env_file` fixture in `tests/conftest.py` covers both.
+- **`load_env_file()` in tests:** Reads `.env` only for variables not already present, but patch it to prevent file-based test leakage when environment isolation matters. Patch `tools.common.load_env_file` (and `tools.validators.stale_sensors.load_env_file` if testing stale sensors); the autouse `_stub_load_env_file` fixture in `tests/conftest.py` covers both. It does not reach a program that a test starts, which reads the real `.env` beside its `tools/` folder: start it from `copy_tools(tmp_path)` (`tests/helpers.py`).
 - **`main()` returns `int`:** Validator/command `main()` returns 0 (pass) or 1 (fail). `__main__` blocks use `raise SystemExit(main())`.
 - **Stream separation:** Results/summaries → stdout; diagnostics/errors/warnings/verbose → stderr. Tests assert `captured.out` vs `captured.err`.
 - **`from __future__ import annotations` removed:** Python 3.14 lazy annotations are enabled by default — no longer needed.
@@ -231,7 +236,7 @@ from tools.validators.entity_definitions import EntityDefinitionExtractor
 - **Registry concurrency:** Stale-sensor registry loading retries after 100ms when atomic `.storage/` writes cause a transient `JSONDecodeError`; scope any similar retry to the loader that needs it.
 - **Validator exception contracts:** Direct validators should handle expected filesystem, JSON/schema, and malformed-input failures with diagnostics; the aggregate `ha_cli validate` runner converts unexpected validator exceptions into failed results so sibling validators complete.
 - **Atomic YAML formatting:** `make format-yaml` delegates to `tools/format_yaml.py`, which writes a sibling temporary file and replaces the source only after serialization succeeds; it preserves the source mode.
-- **MCP single source of truth:** `.ha-mcp-url` (or `.env` `HA_MCP_URL`) is consumed directly by `opencode.json` and proxied to Antigravity via `tools/ha_mcp_bridge.py`.
+- **MCP single source of truth:** `.ha-mcp-url` is consumed directly by `opencode.json` and proxied to Antigravity via `tools/ha_mcp_bridge.py`, which reads it once at start. `HA_MCP_URL` in `.env` is a fallback for the bridge only, but the setup scripts copy it over `.ha-mcp-url`.
 - **Threshold-selection tests:** When testing timestamp min/max selection against a threshold, place candidate values on opposite sides of the threshold so the assertion distinguishes the selected value.
 
 ### Git Commit Trailers
@@ -262,7 +267,7 @@ Co-authored-by: Antigravity <noreply@antigravity.google>
 
 Config changes often not in git history — `backups/` is the real record. Use `home-assistant-backup` skill.
 - Find changes/regressions (fastest): `make changelog-search PATTERN='<text>' DAYS=7` (searches plain-text diffs)
-- Find historical snapshot content: `make backup-search PATTERN='<text>' LIMIT=5` (searches archive files)
+- Find historical snapshot content: `make backup-search PATTERN='<text>' [LIMIT=5]` (searches archive files; `LIMIT=5` searches only the five newest)
 - Extract: `tar -xzOf backups/ha_config_<ts>.tar.gz config/automations.yaml`
 - Compare: extract to `/tmp/`, then diff
 - Revert: ask about individual settings, don't blindly restore
@@ -351,4 +356,4 @@ Zone tuning: increase `inertia`/`loitering_time` for false alerts. After changes
 6. False Frigate alerts → check zoned vs unzoned, increase `inertia`/`loitering_time`
 7. Restart Frigate addon → SSH: `ssh homeassistant "ha apps restart ccab4aaf_frigate-fa-beta"`. Supervisor API returns 401.
 8. Z2M entity_ids stuck as hex → stop HA, clean entries from `entities`+`deleted_entities` in `core.entity_registry`, and `devices`+`deleted_devices` in `core.device_registry`, restart.
-9. "Incorrect config" / package-install output → only known package-resolution noise is filtered in `tools/validators/ha_official.py`. A "Successful config (partial)" result with exit 0 is a passing result; other nonzero HA check failures remain failures.
+9. "Incorrect config" / package-install output → only known package-resolution noise is filtered in `tools/validators/ha_official.py`. A "Successful config (partial)" result with exit 0 passes only if HA does not refuse part of the YAML ("has been disabled", "Invalid config for", "Setup of package"). If the stated reason can be something that is only missing locally (an integration, a trigger or condition name, or a path), the line stays a warning and the check passes. Read every such warning: `Invalid trigger '...'` or `Invalid condition "..."` can also be a typing mistake or a dead key such as `battery.low`, and HA then disables the automation on the server too. Nonzero HA check failures remain failures.

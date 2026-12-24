@@ -100,7 +100,7 @@ If Home Assistant is temporarily restarting or your network is offline, the vali
 flowchart TD
     API{"Is HA API Reachable?"}
     API -->|"Yes (Online)"| Full["🌐 Full Online Validation<br/>(Live template evaluation & service registry lookup)"]
-    API -->|"No (Offline)"| Fallback["🛡️ Graceful Offline Fallback<br/>• Service refs fall back to regex syntax check<br/>• Templates fall back to brace-balance check<br/>• Stale sensors check is skipped"]
+    API -->|"No (Offline)"| Fallback["🛡️ Graceful Offline Fallback<br/>• Service refs fall back to regex syntax check<br/>• Templates fall back to a Jinja syntax check<br/>• Stale sensors check is skipped"]
 ```
 
 ---
@@ -114,6 +114,6 @@ uv run python tools/ha_cli.py validate
 # Force re-run all validators (ignore cache)
 uv run python tools/ha_cli.py validate --force
 
-# Quiet mode (only print errors/warnings)
+# Quiet mode (only print failures; warnings of passing checks stay hidden)
 uv run python tools/ha_cli.py validate --quiet
 ```

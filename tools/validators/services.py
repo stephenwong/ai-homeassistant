@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Service reference validator for Home Assistant configuration files.
 
 Validates that all ``service:``/``action:`` targets in automations and scripts
@@ -6,14 +5,13 @@ correspond to loaded services on the Home Assistant instance. Degrades to a
 format-only check when the HA API is unreachable.
 """
 
-import re
 from typing import Any
 
+from tools.common import is_valid_entity_id
 from tools.ha.client import HAClient  # noqa: F401 — kept for test patch targets
 from tools.validators._templates import is_dynamic_or_tag
 from tools.validators.base import ValidatorBase
 
-_SERVICE_RE = re.compile(r"^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$")
 _STEP_SERVICE_KEYS = ("action", "service")
 
 # Top-level keys whose values are service-call payloads (not nested steps).
@@ -30,27 +28,6 @@ _NO_RECURSE = {
     "fields",
     "template",
 }
-
-
-def _device_action_service(data: Any) -> str | None:
-    """Return the synthetic service name for a device-action step."""
-    if (
-        not isinstance(data, dict)
-        or "device_id" not in data
-        or "domain" not in data
-        or "type" not in data
-        or data.get("condition") == "device"
-        or data.get("trigger") == "device"
-        or data.get("platform") == "device"
-        or not isinstance(data.get("domain"), str)
-        or not isinstance(data.get("type"), str)
-    ):
-        return None
-
-    synthetic = f"{data['domain']}.{data['type']}"
-    if is_dynamic_or_tag(synthetic):
-        return None
-    return synthetic
 
 
 def _normalize_service_catalog(catalog: list[Any]) -> set[str]:
@@ -83,10 +60,6 @@ class ServiceValidator(ValidatorBase):
         cls, data: Any, path: str, out: list[tuple[str, str]]
     ) -> None:
         if isinstance(data, dict):
-            # M10a: HA device-action steps have no `service`/`action` key.
-            synthetic = _device_action_service(data)
-            if synthetic is not None:
-                out.append((synthetic, f"{path}.device_action"))
             for k, v in data.items():
                 p = f"{path}.{k}" if path else str(k)
                 if k in _STEP_SERVICE_KEYS and isinstance(v, str):
@@ -123,7 +96,8 @@ class ServiceValidator(ValidatorBase):
         found: list[tuple[str, str]] = []
         err_before = len(self.errors)
         for fp, data in self.iter_yaml_payloads():
-            self._extract_services(data, fp.name, found)
+            source = str(fp.relative_to(self.config_dir))
+            self._extract_services(data, source, found)
         all_ok = len(self.errors) == err_before
 
         if not found:
@@ -145,10 +119,10 @@ class ServiceValidator(ValidatorBase):
         valid = self._get_services()
 
         for svc, path in references:
-            if "." in svc and not _SERVICE_RE.fullmatch(svc):
+            if "." in svc and not is_valid_entity_id(svc.lower()):
                 self.errors.append(f"{path}: Malformed service '{svc}'")
                 all_ok = False
-            elif valid is not None and "." in svc and svc not in valid:
+            elif valid is not None and "." in svc and svc.lower() not in valid:
                 self.warnings.append(
                     f"{path}: Unknown service '{svc}' (service not loaded?)"
                 )

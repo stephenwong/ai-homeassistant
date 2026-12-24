@@ -1,13 +1,22 @@
 """Tests for tools/reload_config.py - HA config reload via API."""
 
+import os
+import select
+import socket
 import subprocess
+import sys
 from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
-from tests.helpers import make_completed_process, make_response, mock_json_client
+from tests.helpers import (
+    copy_tools,
+    make_completed_process,
+    make_response,
+    mock_json_client,
+)
 from tools.common import HARequestError
 from tools.ha.client import HAClient
 from tools.reload_config import (
@@ -373,7 +382,7 @@ class TestReloadConfig:
         from tools.reload_config import _resolve_reload_services
 
         assert _resolve_reload_services(set(), summary=False) == (FULL_RELOAD_SERVICE,)
-        assert "No config changes detected" in capsys.readouterr().err
+        assert "Git reports no changed files" in capsys.readouterr().err
 
     def test_service_resolution_suppresses_fallback_warnings_in_summary(self, capsys):
         from tools.reload_config import _resolve_reload_services
@@ -559,8 +568,8 @@ class TestReloadConfig:
             return_value={"automation/reload"},
         ):
             reload_config(summary=True)
-        out = capsys.readouterr().out
-        assert "must be an integer" not in out
+        out, err = capsys.readouterr()
+        assert "must be an integer" not in out + err
 
     def test_elapsed_duration_uses_monotonic_clock(self, monkeypatch):
         import tools.reload_config as reload_module
@@ -669,6 +678,33 @@ class TestL70ErrorDetail:
         assert ok is False
         _, err = capsys.readouterr()
         assert "Bad config syntax" in err
+
+    @pytest.mark.parametrize("summary", [True, False])
+    def test_refused_yaml_is_explained_without_its_values(
+        self, monkeypatch, capsys, summary
+    ):
+        # The first value alone is longer than the 1000 characters that are shown.
+        message = (
+            "Cannot quick reload all YAML configurations because the configuration is "
+            "not valid: Invalid config for 'homeassistant' at configuration.yaml, line "
+            "3: expected a mapping for dictionary value 'packages', got "
+            f"[{{'headers': {{'Authorization': '{'FAKE' * 300}'}}}}]\n"
+            "Invalid config for 'http' at configuration.yaml, line 9: expected a port "
+            "number between 1 and 65535 for dictionary value 'http->server_port', got "
+            "'FAKE'"
+        )
+        client = _make_client()
+        client.post.return_value = make_response({"message": message}, status=500)
+        monkeypatch.setattr("tools.reload_config.HAClient.from_env", lambda: client)
+        with patch(
+            "tools.reload_config.detect_changed_services",
+            return_value={FULL_RELOAD_SERVICE},
+        ):
+            assert reload_config(summary=summary) is False
+        out, err = capsys.readouterr()
+        assert "FAKE" not in out + err
+        assert "line 3: expected a mapping for dictionary value 'packages'" in err
+        assert "line 9: expected a port number" in err
 
 
 class TestClassifyChangedFiles:
@@ -801,3 +837,28 @@ class TestMissingTokenHelpHint:
         assert "Create a .env file" not in captured.err
         assert "network unreachable" in captured.err
         assert result is False
+
+
+@pytest.mark.parametrize(("option", "exit_code"), [("--help", 0), ("--dry-run", 2)])
+def test_script_option_does_not_reload(tmp_path, option, exit_code):
+    tools = copy_tools(tmp_path)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "HA_URL": f"http://127.0.0.1:{server.getsockname()[1]}",
+            "HA_TOKEN": "tok",
+            "HA_RELOAD_TIMEOUT": "1",
+            "BACKUP_DIR": str(tmp_path),
+        }
+        result = subprocess.run(
+            [sys.executable, str(tools / "reload_config.py"), option],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        contacted = select.select([server], [], [], 0)[0]
+    assert not contacted, result.stderr
+    assert result.returncode == exit_code, result.stderr

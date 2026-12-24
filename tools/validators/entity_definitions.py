@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Entity definition extraction from Home Assistant configuration files.
 
 Extracts which entities are defined by the config itself (groups, input_helpers,
@@ -7,6 +6,7 @@ template entities, automations, scripts, scenes, zones) vs. the entity registry.
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -14,6 +14,7 @@ import yaml
 
 from tools.common import is_valid_entity_id
 from tools.validators._storage import _load_storage_data
+from tools.validators._templates import is_jinja_template
 from tools.validators.base import HAYamlLoader
 
 _OBJECT_ID_RE = re.compile(r"^[a-z0-9_]+$")
@@ -30,8 +31,6 @@ _INPUT_HELPER_DOMAINS = (
     "schedule",
 )
 
-_PLATFORM_SENSOR_DOMAINS = ("sensor", "binary_sensor")
-
 _TEMPLATE_ENTITY_DOMAINS = (
     "sensor",
     "binary_sensor",
@@ -41,16 +40,85 @@ _TEMPLATE_ENTITY_DOMAINS = (
     "select",
     "button",
     "alarm_control_panel",
+    "climate",
     "cover",
     "device_tracker",
     "event",
     "fan",
     "image",
     "lock",
+    "media_player",
     "update",
     "vacuum",
+    "water_heater",
     "weather",
 )
+
+# Actions that create an entity, and the option that holds its object_id.
+_CREATING_ACTIONS = {
+    "device_tracker.see": "dev_id",
+    "group.set": "object_id",
+    "scene.create": "scene_id",
+}
+
+# Common sections that create no entity.
+_SECTIONS_WITHOUT_ENTITIES = (
+    "api",
+    "default_config",
+    "frontend",
+    "history",
+    "homekit",
+    "http",
+    "intent_script",
+    "logbook",
+    "logger",
+    "lovelace",
+    "recorder",
+    "rest_command",
+    "shell_command",
+)
+
+# Any other section, such as mqtt, may create entities that the extractor misses.
+_READABLE_SECTIONS = frozenset(
+    {
+        "alert",
+        "automation",
+        "group",
+        "homeassistant",
+        "packages",
+        "scene",
+        "script",
+        "template",
+        "zone",
+        *_INPUT_HELPER_DOMAINS,
+        *_SECTIONS_WITHOUT_ENTITIES,
+    }
+)
+
+
+class _IncludeLoader(HAYamlLoader):
+    """Loader whose include tags hold the path relative to the including file."""
+
+
+def _make_include_constructor(
+    tag: str,
+) -> Callable[[yaml.Loader, yaml.ScalarNode], str]:
+    """Return a constructor that adds the folder of the open file to the path."""
+
+    def constructor(loader: yaml.Loader, node: yaml.ScalarNode) -> str:
+        return f"{tag} {Path(loader.name).parent / loader.construct_scalar(node)}"
+
+    return constructor
+
+
+for _tag in (
+    "!include",
+    "!include_dir_list",
+    "!include_dir_merge_list",
+    "!include_dir_named",
+    "!include_dir_merge_named",
+):
+    _IncludeLoader.add_constructor(_tag, _make_include_constructor(_tag))
 
 
 class EntityDefinitionExtractor:
@@ -77,6 +145,18 @@ class EntityDefinitionExtractor:
         self.info = info
         self._config_defined_entities: set[str] | None = None
         self._restore_entities: set[str] | None = None
+        self._yaml_files: dict[Path, Any] = {}
+        # Sections that may define any entity, and domains that may have more
+        # entities than the extractor finds.
+        self._unread_sections: set[str] = set()
+        self._unread_domains: set[str] = set()
+        # Every file of the configuration, set by the caller.
+        self.config_files: list[Path] = []
+        # (domain, platform, unique id) -> registered entity id, set by the caller
+        # before the first extraction.
+        self.registered_ids: dict[tuple[str, str, str], str] = {}
+        # Entity id derived from YAML -> entity id that the registry holds instead.
+        self.renamed_entities: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Slugify / validation helpers
@@ -84,11 +164,11 @@ class EntityDefinitionExtractor:
 
     @classmethod
     def _slugify_object_id(cls, value: str) -> str:
-        """Best-effort HA-like slugify for deriving object_ids from names."""
-        slug = value.strip().lower()
-        slug = re.sub(r"[^a-z0-9_]+", "_", slug)
-        slug = re.sub(r"_+", "_", slug)
-        return slug.strip("_")
+        """Derive an object_id from a name the way Home Assistant does."""
+        # Imported here because it slows the start of every command.
+        from homeassistant.util import slugify
+
+        return slugify(value)
 
     @classmethod
     def _make_entity_id(
@@ -105,7 +185,7 @@ class EntityDefinitionExtractor:
             domain: HA entity domain (e.g. ``"automation"``, ``"scene"``).
             name: Human-readable name to slugify.
             explicit_id: Optional override; when truthy, slugified in place of
-                *name* (used for automation ``id`` fallback).
+                *name*.
 
         Returns:
             ``f"{domain}.{slug}"`` when slugify yields a non-empty slug,
@@ -119,6 +199,28 @@ class EntityDefinitionExtractor:
     def _is_valid_object_id(cls, value: str) -> bool:
         """Check if a string is a valid HA object ID."""
         return bool(_OBJECT_ID_RE.fullmatch(value))
+
+    def possible_sources(self, entity_id: str) -> list[str]:
+        """Return the unread sections that may define *entity_id*."""
+        domain = entity_id.split(".", 1)[0]
+        return sorted(self._unread_sections | (self._unread_domains & {domain}))
+
+    def _registered_or_derived(
+        self,
+        domain: str,
+        unique_id: object,
+        derived: str | None,
+        platform: str | None = None,
+    ) -> str | None:
+        """Return the registered entity id of an item, else the *derived* one."""
+        if platform is None:
+            platform = "homeassistant" if domain == "scene" else domain
+        registered = self.registered_ids.get((domain, platform, str(unique_id)))
+        if registered is None:
+            return derived
+        if derived and derived != registered:
+            self.renamed_entities[derived] = registered
+        return registered
 
     # ------------------------------------------------------------------
     # Restore state loading
@@ -186,12 +288,14 @@ class EntityDefinitionExtractor:
         automation_entities = self._extract_automation_entities(config_data)
         script_entities = self._extract_script_entities(config_data)
         scene_entities = self._extract_scene_entities(config_data)
+        runtime_entities = self._extract_runtime_entities()
         zone_entities = self._extract_zone_entities(config_data)
 
         entities.update(config_entities)
         entities.update(automation_entities)
         entities.update(script_entities)
         entities.update(scene_entities)
+        entities.update(runtime_entities)
         entities.update(zone_entities)
 
         self.info.append(
@@ -202,6 +306,7 @@ class EntityDefinitionExtractor:
             f"automations={len(automation_entities)}, "
             f"scripts={len(script_entities)}, "
             f"scenes={len(scene_entities)}, "
+            f"runtime={len(runtime_entities)}, "
             f"zones={len(zone_entities)})"
         )
 
@@ -220,10 +325,14 @@ class EntityDefinitionExtractor:
             return False
 
     def _load_yaml_glob(self, target: Path) -> list[tuple[Path, Any]]:
-        """Load every ``*.yaml`` under *target* (sorted),
-        returning ``(path, data)`` pairs."""
+        """Load every ``*.yaml`` in the *target* tree (sorted),
+        returning ``(path, data)`` pairs. Like Home Assistant, skip hidden files,
+        hidden folders and ``secrets.yaml``."""
         loaded: list[tuple[Path, Any]] = []
-        for f in sorted(target.glob("*.yaml")):
+        for f in sorted(target.rglob("*.yaml")):
+            parts = f.relative_to(target).parts
+            if f.name == "secrets.yaml" or any(p.startswith(".") for p in parts):
+                continue
             if not self._is_safe_include_path(f):
                 continue
             data = self._load_yaml_file(f)
@@ -278,8 +387,31 @@ class EntityDefinitionExtractor:
             return None
         return None
 
+    def _section(self, config_data: dict, key: str) -> Any:
+        """Return a config section, loading it first when it is an include tag."""
+        value = config_data.get(key)
+        return self._resolve_include(value) if isinstance(value, str) else value
+
+    @staticmethod
+    def _labelled_keys(config_data: dict | None, domain: str) -> list[str]:
+        """Return the ``domain`` and ``domain <label>`` keys of a config."""
+        return [
+            key
+            for key in config_data or {}
+            if isinstance(key, str) and key.split(" ", 1)[0] == domain
+        ]
+
+    def _labelled_sections(self, config_data: dict | None, domain: str) -> list[Any]:
+        """Return ``domain`` and every ``domain <label>`` section, includes loaded."""
+        return [
+            self._section(config_data or {}, key)
+            for key in self._labelled_keys(config_data, domain)
+        ]
+
     def _load_yaml_file(self, file: Path) -> Any | None:
         """Open+parse a YAML file, recording extraction warnings on parse failure.
+
+        Each file is read once, so a broken file gives one warning.
 
         Returns the parsed YAML data on success, or ``None`` on failure (after
         appending a warning via :meth:`_record_extraction_warning`). Callers
@@ -288,12 +420,18 @@ class EntityDefinitionExtractor:
         — this helper does NOT check existence, so a missing file raises
         ``FileNotFoundError`` (a subclass of ``OSError``) and gets a warning.
         """
-        try:
-            with file.open(encoding="utf-8") as f:
-                return yaml.load(f, Loader=HAYamlLoader)
-        except (OSError, yaml.YAMLError, TypeError, ValueError) as e:
-            self._record_extraction_warning(file, e)
-            return None
+        if file not in self._yaml_files:
+            self._yaml_files[file] = None
+            try:
+                with file.open(encoding="utf-8") as f:
+                    data = yaml.load(f, Loader=_IncludeLoader)
+                # The whole file can be one include tag.
+                self._yaml_files[file] = (
+                    self._resolve_include(data) if isinstance(data, str) else data
+                )
+            except (OSError, yaml.YAMLError, TypeError, ValueError) as e:
+                self._record_extraction_warning(file, e)
+        return self._yaml_files[file]
 
     def _load_config_yaml(self) -> dict | None:
         """Load and parse configuration.yaml once; shared across extraction methods."""
@@ -303,14 +441,14 @@ class EntityDefinitionExtractor:
         data = self._load_yaml_file(config_file)
         return data if isinstance(data, dict) else None
 
-    @staticmethod
-    def _as_dict_list(data: Any) -> list[dict]:
-        """Normalize a dict, list of dicts, or other payload into a list of dicts."""
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict)]
-        if isinstance(data, dict):
-            return [data]
-        return []
+    def _as_dict_list(self, data: Any) -> list[dict]:
+        """Normalize a dict, list of dicts, or other payload into a list of dicts.
+
+        A list item that is an include tag is loaded first.
+        """
+        items = data if isinstance(data, list) else [data]
+        loaded = (self._resolve_include(x) if isinstance(x, str) else x for x in items)
+        return [x for x in loaded if isinstance(x, dict)]
 
     def _record_extraction_warning(self, source: Path, error: Exception) -> None:
         """Record entity extraction errors without hiding them."""
@@ -325,54 +463,65 @@ class EntityDefinitionExtractor:
         if not isinstance(config_data, dict):
             return entities
 
-        # Extract group entities
-        # Extract group and input helpers
-        for input_type in ("group", *_INPUT_HELPER_DOMAINS):
-            if input_type in config_data and isinstance(config_data[input_type], dict):
-                for name in config_data[input_type]:
-                    if isinstance(name, str) and self._is_valid_object_id(name):
-                        entities.add(f"{input_type}.{name}")
+        # Imported here because it slows the start of every command.
+        from homeassistant.const import Platform
+
+        for key in config_data:
+            section = str(key).split(" ", 1)[0]
+            if section in _READABLE_SECTIONS:
+                continue
+            if section in Platform:
+                self._unread_domains.add(section)
+            else:
+                self._unread_sections.add(section)
+
+        # Extract groups, alerts and input helpers
+        for input_type in ("group", "alert", *_INPUT_HELPER_DOMAINS):
+            section = self._section(config_data, input_type)
+            if isinstance(section, dict):
+                entities.update(self._keyed_entities(input_type, section))
 
         # Extract template entities
-        if "template" in config_data:
-            template_data = config_data["template"]
+        for template_data in self._labelled_sections(config_data, "template"):
             for item in self._as_dict_list(template_data):
                 entities.update(self._extract_template_entities(item))
 
-        # Extract platform-based sensors/binary_sensors
-        for sensor_type in _PLATFORM_SENSOR_DOMAINS:
-            if sensor_type in config_data:
-                sensor_data = config_data[sensor_type]
-                if isinstance(sensor_data, list):
-                    for item in sensor_data:
-                        if isinstance(item, dict) and (
-                            "platform" in item and item["platform"] == "template"
-                        ):
-                            sensors = item.get("sensors") or {}
-                            for name in sensors:
-                                if isinstance(name, str) and self._is_valid_object_id(
-                                    name
-                                ):
-                                    entities.add(f"{sensor_type}.{name}")
+        # Extract YAML platforms that name their entity (min_max, group, ...). Home
+        # Assistant no longer creates entities from ``platform: template``.
+        for domain in _TEMPLATE_ENTITY_DOMAINS:
+            for platform_data in self._labelled_sections(config_data, domain):
+                for item in self._as_dict_list(platform_data):
+                    platform = item.get("platform", "template")
+                    if platform != "template":
+                        entity_id = self._registered_or_derived(
+                            domain,
+                            item.get("unique_id"),
+                            self._make_entity_id(domain, item.get("name") or ""),
+                            str(platform),
+                        )
+                        if entity_id:
+                            entities.add(entity_id)
 
         # HA packages may be top-level or nested under homeassistant.
         packages = config_data.get("packages")
         if not isinstance(packages, dict):
-            homeassistant = config_data.get("homeassistant")
+            homeassistant = self._section(config_data, "homeassistant")
             if isinstance(homeassistant, dict):
                 packages = homeassistant.get("packages")
         if isinstance(packages, str):
             packages = self._resolve_include(packages)
         if isinstance(packages, dict):
-            for pkg in packages.values():
+            for name in packages:
+                pkg = self._section(packages, name)
                 if isinstance(pkg, dict):
                     entities.update(self._extract_from_configuration(pkg))
-                    if "automation" in pkg:
+                    if self._labelled_keys(pkg, "automation"):
                         entities.update(self._extract_automation_entities(pkg))
-                    if "script" in pkg:
+                    if self._labelled_keys(pkg, "script"):
                         entities.update(self._extract_script_entities(pkg))
-                    if "scene" in pkg:
+                    if self._labelled_keys(pkg, "scene"):
                         entities.update(self._extract_scene_entities(pkg))
+                    entities.update(self._extract_config_zones(pkg))
 
         return entities
 
@@ -381,7 +530,7 @@ class EntityDefinitionExtractor:
 
         Per HA docs: default_entity_id controls automatic entity_id generation.
         unique_id exists to allow changing entity_id in the UI - it's NOT the
-        entity_id.
+        entity_id. Home Assistant puts the unique_id of the section in front of it.
         See: https://www.home-assistant.io/integrations/template/
         """
         entities: set[str] = set()
@@ -389,23 +538,37 @@ class EntityDefinitionExtractor:
         if not isinstance(template_config, dict):
             return entities
 
+        if "use_blueprint" in template_config:
+            self._unread_sections.add("template")
+        section_id = template_config.get("unique_id")
         for entity_type in _TEMPLATE_ENTITY_DOMAINS:
             if entity_type in template_config:
-                type_data = template_config[entity_type]
+                type_data = self._section(template_config, entity_type)
                 for item in self._as_dict_list(type_data):
                     default_entity_id = item.get("default_entity_id")
                     name = item.get("name", "")
+                    if not default_entity_id and (
+                        not name or is_jinja_template(str(name))
+                    ):
+                        self._unread_domains.add(entity_type)
+                    derived = None
                     if default_entity_id:
                         default_entity_id = str(default_entity_id)
                         if "." in default_entity_id:
                             if is_valid_entity_id(default_entity_id):
-                                entities.add(default_entity_id)
+                                derived = default_entity_id
                         elif self._is_valid_object_id(default_entity_id):
-                            entities.add(f"{entity_type}.{default_entity_id}")
+                            derived = f"{entity_type}.{default_entity_id}"
                     elif name:
-                        object_id = self._slugify_object_id(str(name))
-                        if object_id:
-                            entities.add(f"{entity_type}.{object_id}")
+                        derived = self._make_entity_id(entity_type, name)
+                    unique_id = item.get("unique_id")
+                    if section_id and unique_id:
+                        unique_id = f"{section_id}-{unique_id}"
+                    entity_id = self._registered_or_derived(
+                        entity_type, unique_id, derived, "template"
+                    )
+                    if entity_id:
+                        entities.add(entity_id)
 
         return entities
 
@@ -414,18 +577,15 @@ class EntityDefinitionExtractor:
         config_data: dict | None,
         config_key: str,
         file_name: str,
-    ) -> Any:
-        """Resolve a config section from !include, inline value, or sidecar file."""
-        if isinstance(config_data, dict) and config_key in config_data:
-            include_value = config_data.get(config_key)
-            if isinstance(include_value, str) and include_value.startswith("!include"):
-                return self._resolve_include(include_value)
-            return include_value
+    ) -> list[Any]:
+        """Return the matching config sections, or the sidecar file without any."""
+        if self._labelled_keys(config_data, config_key):
+            return self._labelled_sections(config_data, config_key)
 
         sidecar = self.config_dir / file_name
         if sidecar.exists():
-            return self._load_yaml_file(sidecar)
-        return None
+            return [self._load_yaml_file(sidecar)]
+        return []
 
     def _extract_named_entities(
         self,
@@ -435,27 +595,22 @@ class EntityDefinitionExtractor:
         config_key: str,
         name_field: str,
         file_name: str,
-        allow_id_fallback: bool = False,
     ) -> set[str]:
         """Extract entities defined in list-of-dicts configuration files.
 
         Centralises the resolve-include → file-fallback loop shared by
-        automation/scene extraction. When *allow_id_fallback* is True
-        (automation-only), an item with empty *name_field* but a non-empty
-        ``id`` falls back to slugifying the id.
+        automation/scene extraction. An item without *name_field* counts only
+        when the registry knows its ``id``.
         """
-        raw = self._resolve_config_or_sidecar(config_data, config_key, file_name)
         entities: set[str] = set()
-        for item in self._as_dict_list(raw):
-            name = item.get(name_field, "")
-            if name:
-                entity_id = self._make_entity_id(domain, name)
+        for raw in self._resolve_config_or_sidecar(config_data, config_key, file_name):
+            for item in self._as_dict_list(raw):
+                derived = self._make_entity_id(domain, item.get(name_field) or "")
+                entity_id = self._registered_or_derived(domain, item.get("id"), derived)
                 if entity_id:
                     entities.add(entity_id)
-            elif allow_id_fallback and item.get("id"):
-                entity_id = self._make_entity_id(domain, "", explicit_id=item.get("id"))
-                if entity_id:
-                    entities.add(entity_id)
+                else:
+                    self._unread_domains.add(domain)
         return entities
 
     def _extract_automation_entities(self, config_data: dict | None = None) -> set[str]:
@@ -466,7 +621,6 @@ class EntityDefinitionExtractor:
             config_key="automation",
             name_field="alias",
             file_name="automations.yaml",
-            allow_id_fallback=True,
         )
 
     def _extract_dictionary_entities(
@@ -478,14 +632,23 @@ class EntityDefinitionExtractor:
         file_name: str,
     ) -> set[str]:
         """Extract entities whose configuration is keyed by object_id."""
-        raw = self._resolve_config_or_sidecar(config_data, config_key, file_name)
-        if not isinstance(raw, dict):
-            return set()
-        return {
-            f"{domain}.{object_id}"
-            for object_id in raw
-            if isinstance(object_id, str) and self._is_valid_object_id(object_id)
-        }
+        entities: set[str] = set()
+        for raw in self._resolve_config_or_sidecar(config_data, config_key, file_name):
+            if isinstance(raw, dict):
+                entities.update(self._keyed_entities(domain, raw))
+        return entities
+
+    def _keyed_entities(self, domain: str, section: dict) -> set[str]:
+        """Return the entities of a mapping whose keys are object_ids."""
+        entities: set[str] = set()
+        for key in section:
+            if isinstance(key, str) and self._is_valid_object_id(key):
+                entity_id = self._registered_or_derived(domain, key, f"{domain}.{key}")
+                if entity_id:
+                    entities.add(entity_id)
+            else:
+                self._unread_domains.add(domain)
+        return entities
 
     def _extract_script_entities(self, config_data: dict | None = None) -> set[str]:
         """Extract script entities from scripts.yaml."""
@@ -504,8 +667,50 @@ class EntityDefinitionExtractor:
             config_key="scene",
             name_field="name",
             file_name="scenes.yaml",
-            allow_id_fallback=False,
         )
+
+    def _extract_runtime_entities(self) -> set[str]:
+        """Extract entities that actions such as scene.create make at run time.
+
+        Reads every top-level file plus the files that the configuration includes.
+        """
+        for path in sorted({*self.config_dir.glob("*.y*ml"), *self.config_files}):
+            if path.name != "secrets.yaml":
+                self._load_yaml_file(path)
+        entities: set[str] = set()
+        pending: list[Any] = list(self._yaml_files.values())
+        visited: set[int] = set()  # an anchor may contain itself
+        while pending:
+            node = pending.pop()
+            if id(node) in visited:
+                continue
+            visited.add(id(node))
+            if isinstance(node, list):
+                pending.extend(node)
+            elif isinstance(node, dict):
+                pending.extend(node.values())
+                data = node.get("data")
+                for action, option in _CREATING_ACTIONS.items():
+                    if action not in (node.get("action"), node.get("service")):
+                        continue
+                    domain = action.split(".", 1)[0]
+                    object_id = data.get(option) if isinstance(data, dict) else None
+                    if isinstance(object_id, str) and self._is_valid_object_id(
+                        object_id
+                    ):
+                        entities.add(f"{domain}.{object_id}")
+                    else:
+                        self._unread_domains.add(domain)
+        return entities
+
+    def _extract_config_zones(self, config_data: dict | None) -> set[str]:
+        """Extract zones that are written in YAML."""
+        entities: set[str] = set()
+        for zone in self._as_dict_list(self._section(config_data or {}, "zone")):
+            entity_id = self._make_entity_id("zone", zone.get("name") or "")
+            if entity_id:
+                entities.add(entity_id)
+        return entities
 
     def _extract_zone_entities(self, config_data: dict | None) -> set[str]:
         """Extract zone entities from configuration and storage.
@@ -513,19 +718,7 @@ class EntityDefinitionExtractor:
         Zones can be defined in configuration.yaml or via the UI (.storage/core.zone).
         zone.home is handled separately as a built-in entity.
         """
-        entities: set[str] = set()
-
-        # Extract from pre-loaded configuration.yaml data
-        if isinstance(config_data, dict) and "zone" in config_data:
-            zone_data = config_data["zone"]
-            if isinstance(zone_data, list):
-                for zone in zone_data:
-                    if isinstance(zone, dict):
-                        name = zone.get("name", "")
-                        if name:
-                            entity_id = self._make_entity_id("zone", name)
-                            if entity_id:
-                                entities.add(entity_id)
+        entities = self._extract_config_zones(config_data)
 
         # Extract from storage (UI-configured zones)
         zone_storage = self.storage_dir / "core.zone"

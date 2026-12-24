@@ -150,6 +150,13 @@ override-dependencies = [
     "uv>=0.13.15",
     "zeroconf>=0.154.1",
 ]
+# Same versions as homeassistant/components/bluetooth/manifest.json, so that
+# check_config does not replace them. Update with every Home Assistant upgrade.
+constraint-dependencies = [
+    "bleak==3.0.2",
+    "bluetooth-auto-recovery==1.6.4",
+    "habluetooth==7.2.1",
+]
 
 [tool.codespell]
 ignore-words-list = "hass"

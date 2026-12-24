@@ -1,5 +1,11 @@
 """TDD tests for tools/commands/edit.py — ha_cli edit subcommand."""
 
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +24,7 @@ from tools.commands.edit import (
     run,
 )
 from tools.ha.yaml_editor import YAMLEditor
+from tools.ha_cli import main
 
 
 def _boom(*arguments, **keywords):
@@ -122,6 +129,11 @@ def _write_file(cfg_dir, basename, content):
 def _read_yaml(config_dir, basename):
     """Read one edited YAML document for serialization assertions."""
     return yaml.safe_load((config_dir / f"{basename}.yaml").read_text(encoding="utf-8"))
+
+
+def _edit(config_dir, file, *args):
+    """Run the edit command through the real parser."""
+    return main(["edit", file, *args, "-c", str(config_dir)])
 
 
 class TestDispatchByFiletype:
@@ -340,6 +352,41 @@ class TestRunSet:
         err = capsys.readouterr().err
         assert "not found" in err.lower()
 
+    @pytest.mark.parametrize(
+        ("pair", "expected"),
+        [
+            ("description=Light #2 is broken", "Light #2 is broken"),
+            ("description=Kitchen: motion lights", "Kitchen: motion lights"),
+            ("alias=Kitchen: alarm", "Kitchen: alarm"),
+            ("id=1700000000000", "1700000000000"),
+            ('description="true"', "true"),
+            ('description="on"', "on"),
+            ("description=", ""),
+            ("variables=foo: bar", {"foo": "bar"}),
+            (
+                'conditions={{ is_state("sun.sun", "up") }}',
+                '{{ is_state("sun.sun", "up") }}',
+            ),
+        ],
+    )
+    def test_set_value_types(self, tmp_path, pair, expected):
+        """id, alias and description are always text; other values are YAML."""
+        _write_file(tmp_path, "automations", "- alias: x\n")
+        _write_file(tmp_path, "scripts", "x:\n  mode: single\n")
+        for file in ("automations", "scripts"):
+            assert _edit(tmp_path, file, "x", "--set", pair) == 0
+        key = pair.partition("=")[0]
+        assert _read_yaml(tmp_path, "automations")[0][key] == expected
+        assert _read_yaml(tmp_path, "scripts")["x"][key] == expected
+
+    def test_repeated_set_stores_every_value(self, tmp_path):
+        _write_file(tmp_path, "automations", "- alias: A\n")
+        pairs = ["--set", "mode=queued", "--set", "max=2"]
+        assert _edit(tmp_path, "automations", "A", *pairs) == 0
+        assert _read_yaml(tmp_path, "automations") == [
+            {"alias": "A", "mode": "queued", "max": 2}
+        ]
+
 
 class TestRunAdd:
     def _args(self, cfg_dir, json_str=None):
@@ -397,6 +444,34 @@ class TestRunAdd:
         assert result == 1
         assert "could not write" in capsys.readouterr().err.lower()
 
+    @pytest.mark.parametrize(
+        ("file", "start"), [("automations", "- alias: old"), ("scripts", "old:")]
+    )
+    def test_add_keeps_text_that_home_assistant_would_convert(
+        self, tmp_path, file, start
+    ):
+        """YAML 1.1 reads 22:30:00 as a number and on as a boolean without quotes."""
+        new = {
+            "alias": "new",
+            "variables": {"on": "yes", "1:30": "x"},
+            "triggers": [{"at": "22:30:00"}, {"to": "on", "for": "1:30"}],
+            "actions": [{"delay": "1:30"}],
+        }
+        _write_file(tmp_path, file, f"{start}\n  delay: 10:00\n")
+        assert _edit(tmp_path, file, "--add", json.dumps(new)) == 0
+        data = _read_yaml(tmp_path, file)
+        old, added = data if file == "automations" else data.values()
+        assert old["delay"] == 600
+        assert added == new
+
+    def test_repeated_add_is_refused(self, tmp_path):
+        path = _write_file(tmp_path, "automations", "- alias: A\n")
+        entries = ["--add", '{"alias": "B"}', "--add", '{"alias": "C"}']
+        with pytest.raises(SystemExit) as error:
+            _edit(tmp_path, "automations", *entries)
+        assert error.value.code == 2
+        assert path.read_text() == "- alias: A\n"
+
 
 class TestRunRemove:
     def _args(self, cfg_dir, alias=None):
@@ -445,9 +520,10 @@ class TestEdgeCases:
         assert result == 1
         assert "conflicting" in capsys.readouterr().err.lower()
 
-    def test_conflicting_add_and_show_rejected(self):
-        result = run(make_args(show=True, add='{"x":1}'))
+    def test_conflicting_add_and_show_rejected(self, tmp_path, capsys):
+        result = run(make_args(config=str(tmp_path), show=True, add='{"x":1}'))
         assert result == 1
+        assert "conflicting" in capsys.readouterr().err.lower()
 
     def test_set_rejects_dotted_nested_key(self, tmp_path, capsys):
         _write_file(
@@ -466,7 +542,7 @@ class TestEdgeCases:
         result = run(args)
         assert result == 1
         err = capsys.readouterr().err
-        assert "could not parse" in err.lower() or "yaml" in err.lower()
+        assert "could not parse" in err.lower()
         assert "Traceback" not in err
 
     def test_execution_file_not_found_reports_read_error(
@@ -526,6 +602,16 @@ class TestEdgeCases:
         data = _read_yaml(tmp_path, "scripts")
         assert isinstance(data, dict)
         assert "notify" in data
+
+    def test_add_script_without_id_and_with_a_valid_key(self, tmp_path):
+        """Home Assistant refuses an id in a script and a key like "Good Night"."""
+        for names in ({"id": "movie_time", "alias": "Movie"}, {"alias": "Good Night"}):
+            entry = json.dumps({**names, "sequence": []})
+            assert _edit(tmp_path, "scripts", "--add", entry) == 0
+        assert _read_yaml(tmp_path, "scripts") == {
+            "movie_time": {"alias": "Movie", "sequence": []},
+            "good_night": {"alias": "Good Night", "sequence": []},
+        }
 
     def test_add_to_new_scripts_file_creates_dict(self, tmp_path):
         """--add to a non-existent scripts file creates a dict, not a list."""
@@ -679,6 +765,15 @@ delete:
         assert result == 1
         assert "could not read" in capsys.readouterr().err.lower()
 
+    def test_closed_pipe_is_not_a_read_error(self, tmp_path):
+        """``| head`` closes the pipe; ha_cli.main then ends without a message."""
+        _write_file(tmp_path, "automations", "- alias: A\n")
+        with (
+            patch.object(sys.stdout, "write", side_effect=BrokenPipeError),
+            pytest.raises(BrokenPipeError),
+        ):
+            run(make_args(config=str(tmp_path), show=True))
+
     # TypeError handlers
 
     @pytest.mark.parametrize(
@@ -751,9 +846,7 @@ delete:
             )
         )
         assert result == 0
-        assert _read_yaml(tmp_path, "scripts") == {
-            "notify": {"id": "notify", "sequence": []}
-        }
+        assert _read_yaml(tmp_path, "scripts") == {"notify": {"sequence": []}}
 
     def test_scalar_yaml_is_rejected(self, tmp_path, capsys):
         _write_file(tmp_path, "automations", "42\n")
@@ -853,7 +946,9 @@ class TestParseValue:
             assert isinstance(_parse_value(raw), int)
 
     def test_yaml_error_falls_back_to_raw(self):
-        assert _parse_value("[1, 2") == "[1, 2"
+        assert _parse_value("@home") == "@home"
+        with pytest.raises(ValueError, match="not a valid YAML list or mapping"):
+            _parse_value("[1, 2")
 
 
 class TestRunSetOutput:
@@ -916,3 +1011,119 @@ def test_edit_round_trip_preserves_comments(tmp_path):
     saved = auto.read_text(encoding="utf-8")
     assert "# top-level comment" in saved
     assert "# inline comment" in saved
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["A", "--set", "mode=single"], ["A", "--remove"], ["--add", '{"alias": "B"}']],
+)
+def test_comment_above_bracketed_list_gives_a_message(tmp_path, capsys, args):
+    source = "# note\n[{alias: A}]\n"
+    path = tmp_path / "automations.yaml"
+    path.write_text(source)
+    assert main(["edit", "automations", *args, "-c", str(tmp_path)]) == 1
+    assert "could not write" in capsys.readouterr().err
+    assert path.read_text() == source
+
+
+DUPLICATE_ALIAS = """\
+- id: first
+  alias: A
+- id: second
+  alias: A
+- id: third
+  alias: B
+"""
+# ruamel.yaml would write the last two lines of A as one, which cannot be read.
+COMMENTED_FLOW_ITEM = """\
+- alias: A
+  triggers:
+    # motion
+    - {trigger: state, entity_id: binary_sensor.hall}  # hallway
+    - trigger: state
+      entity_id: binary_sensor.door
+- alias: B
+"""
+# ruamel.yaml would add an empty line to this text.
+FOLDED_TAB = "- alias: A\n  message: >\n    one\n    \ttwo\n- alias: B\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "args", "message"),
+    [
+        ("- alias: A\n", ["A", "--set", 'triggers=[{"to": "on"'], "--set triggers:"),
+        (COMMENTED_FLOW_ITEM, ["B", "--set", "mode=single"], "cannot be read"),
+        (FOLDED_TAB, ["B", "--set", "mode=single"], "would change its values"),
+        ("# Header\n---\n- alias: A\n", ["A", "--set", "mode=single"], "'# Header'"),
+        (DUPLICATE_ALIAS, ["A", "--set", "mode=single"], "'first', 'second'"),
+        (DUPLICATE_ALIAS, ["A", "--remove"], "'first', 'second'"),
+        (DUPLICATE_ALIAS, ["B", "--set", "alias=A"], "already exists"),
+    ],
+    ids=[
+        "incomplete-list",
+        "unreadable-result",
+        "changed-value",
+        "lost-comment",
+        "set-duplicate-alias",
+        "remove-duplicate-alias",
+        "rename-to-used-alias",
+    ],
+)
+def test_refused_edit_keeps_the_file(tmp_path, capsys, source, args, message):
+    path = _write_file(tmp_path, "automations", source)
+    assert _edit(tmp_path, "automations", *args) == 1
+    assert message in capsys.readouterr().err
+    assert path.read_text() == source
+
+
+@pytest.mark.parametrize("args", [[], ["A", "--set", "mode=single"], ["A", "--remove"]])
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("- alias: Küche\n".encode("latin-1"), "could not read"),
+        (b"- alias: A\n  date: 2026-02-30\n", "could not parse"),
+    ],
+)
+def test_unusable_content_gives_a_message(tmp_path, capsys, args, source, message):
+    path = tmp_path / "automations.yaml"
+    path.write_bytes(source)
+    assert _edit(tmp_path, "automations", *args) == 1
+    assert message in capsys.readouterr().err
+    assert path.read_bytes() == source
+
+
+def test_edits_at_the_same_time_wait_and_keep_both_changes(tmp_path):
+    for folder in ("locked", "free"):
+        _write_file(tmp_path / folder, "automations", "- alias: A\n- alias: B\n")
+    environ = {
+        **os.environ,
+        "PYTHONPATH": str(Path(edit.__file__).parents[2]),
+        "HA_URL": "http://127.0.0.1:9",
+        "HA_TOKEN": "dummy",
+        "BACKUP_DIR": str(tmp_path),
+    }
+    # The real program, but without the .env file of the developer.
+    code = (
+        "import sys; from tools import common, ha_cli; "
+        "common.load_env_file = lambda: None; sys.exit(ha_cli.main())"
+    )
+
+    def start(folder, alias):
+        args = ["edit", "automations", alias, "--set", "mode=single", "-c", folder]
+        command = [sys.executable, "-c", code, *args]
+        return subprocess.Popen(command, cwd=tmp_path, env=environ)
+
+    lock = os.open(tmp_path / "locked", os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waiting = [start("locked", "A"), start("locked", "B")]
+        # When a later edit elsewhere is done, these two have had time to finish too.
+        assert start("free", "A").wait(timeout=60) == 0
+        assert [process.poll() for process in waiting] == [None, None]
+    finally:
+        os.close(lock)
+    assert [process.wait(timeout=60) for process in waiting] == [0, 0]
+    assert _read_yaml(tmp_path / "locked", "automations") == [
+        {"alias": "A", "mode": "single"},
+        {"alias": "B", "mode": "single"},
+    ]

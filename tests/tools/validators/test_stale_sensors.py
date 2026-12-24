@@ -3,9 +3,10 @@
 import json
 import os
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
+from homeassistant.core import State
 
 from tests.helpers import (
     assert_diagnostic,
@@ -13,7 +14,7 @@ from tests.helpers import (
     mock_json_client,
     write_storage_registry,
 )
-from tools.common import HARequestError
+from tools.common import DEFAULT_HA_URL, HAAuthError, HARequestError
 from tools.validators.stale_sensors import StaleSensorValidator, main
 
 
@@ -157,6 +158,21 @@ def test_api_offline_degrades_gracefully(config_dir):
         v = StaleSensorValidator(str(config_dir))
         assert v.validate_all() is True
         assert_diagnostic(v, "info", "skipped")
+
+
+@pytest.mark.parametrize(
+    ("fail_on_stale", "severity"), [(True, "errors"), (False, "warnings")]
+)
+def test_rejected_token_is_not_treated_as_offline(config_dir, fail_on_stale, severity):
+    """A refused token fails the check in fail mode and warns otherwise."""
+    error = HAAuthError("GET /api/states returned HTTP 401: Unauthorized")
+    with patch(
+        "tools.validators.stale_sensors.HAClient",
+        return_value=mock_json_client(side_effect=error),
+    ):
+        v = StaleSensorValidator(str(config_dir), fail_on_stale=fail_on_stale)
+        assert v.validate_all() is not fail_on_stale
+    assert_diagnostic(v, severity, "HTTP 401")
 
 
 def test_live_fetch_closes_client_on_success(config_dir):
@@ -387,7 +403,7 @@ def test_virtual_platform_ignored(config_dir):
 
 
 def test_restored_entity_flagged(config_dir):
-    """Restored entities are flagged as stale immediately."""
+    """Restored entities are flagged as stale immediately, also in fail mode."""
     validator, result = _run_stale_validation(
         config_dir,
         [
@@ -401,14 +417,16 @@ def test_restored_entity_flagged(config_dir):
         [
             {
                 "entity_id": "sensor.restored_temp",
-                "state": "21.5",
+                "state": "unavailable",
                 "last_updated": "2026-06-25T20:55:00+00:00",
                 "attributes": {"restored": True},
             }
         ],
         datetime(2026, 6, 25, 21, 0, 0, tzinfo=UTC),
+        fail_on_stale=True,
     )
-    assert result is True
+    assert result is False
+    assert validator.stale_entities == ["sensor.restored_temp"]
     assert_diagnostic(validator, "warnings", "sensor.restored_temp")
     assert_diagnostic(validator, "warnings", "restored")
 
@@ -457,7 +475,7 @@ def test_numeric_heartbeat_timestamp(config_dir):
                 "entity_id": "sensor.numeric_temp",
                 "state": "21.5",
                 "last_updated": "2026-06-25T20:55:00+00:00",
-                "attributes": {"last_reported": 1782331200},  # epoch seconds
+                "attributes": {"last_seen": 1782331200},  # epoch seconds
             }
         ],
         datetime.fromtimestamp(1782421200, tz=UTC),
@@ -465,6 +483,7 @@ def test_numeric_heartbeat_timestamp(config_dir):
     assert result is True
     assert_diagnostic(validator, "warnings", "sensor.numeric_temp")
     assert_diagnostic(validator, "warnings", "stale")
+    assert_diagnostic(validator, "warnings", "Last heartbeat was")
 
 
 @pytest.mark.parametrize("ci_value", ["true", "TRUE", "1"])
@@ -774,7 +793,11 @@ def test_fail_on_stale_env_var_picked_up_after_load_env(config_dir, monkeypatch)
     )
     with patch("tools.validators.stale_sensors.HAClient", return_value=mock_client):
         v = StaleSensorValidator(str(config_dir))
-        monkeypatch.setenv("HA_STALE_FAIL", "true")
+        monkeypatch.setenv("HA_STALE_FAIL", "")
+        monkeypatch.setattr(
+            "tools.validators.stale_sensors.load_env_file",
+            lambda: monkeypatch.setenv("HA_STALE_FAIL", "true"),
+        )
         v._get_current_time = MagicMock(
             return_value=datetime(2026, 6, 25, 21, 0, 0, tzinfo=UTC)
         )
@@ -881,11 +904,12 @@ def test_malformed_registry_json(config_dir):
         assert_diagnostic(v, "warnings", "sensor.test_temp")
 
 
-def test_main_dispatch_with_ci_short_circuit(monkeypatch):
+def test_main_dispatch_with_ci_short_circuit(config_dir, monkeypatch, capsys):
     """main() returns 0 when CI=true short-circuits stale sensor validation."""
     monkeypatch.setenv("CI", "true")
-    monkeypatch.setattr("sys.argv", ["stale_sensors", "config"])
+    monkeypatch.setattr("sys.argv", ["stale_sensors", str(config_dir)])
     assert main() == 0
+    assert "Running in CI environment" in capsys.readouterr().err
 
 
 # Timestamp parsing variants
@@ -901,6 +925,13 @@ def test_parse_timestamp_epoch_variants(value):
     v = StaleSensorValidator()
     result = v.parse_timestamp(value)
     assert result == datetime.fromtimestamp(1782331200, tz=UTC)
+
+
+def test_parse_timestamp_tells_epoch_text_from_compact_date():
+    """These milliseconds can also be read as 15 January 1798, 12:34."""
+    v = StaleSensorValidator()
+    assert v.parse_timestamp("1798011551234") == v.parse_timestamp(1798011551234)
+    assert v.parse_timestamp("20261223") == datetime(2026, 12, 23, tzinfo=UTC)
 
 
 def test_parse_timestamp_malformed_string_appends_warning():
@@ -980,6 +1011,15 @@ def test_missing_ha_url_token_skips_gracefully(config_dir):
         assert_diagnostic(v, "info", "not set")
 
 
+def test_default_url_is_used_when_only_the_token_is_set(config_dir, monkeypatch):
+    monkeypatch.delenv("HA_URL")
+    with patch(
+        "tools.validators.stale_sensors.HAClient", return_value=_mock_states([])
+    ) as mock_class:
+        StaleSensorValidator(str(config_dir)).validate_all()
+    mock_class.assert_called_once_with(DEFAULT_HA_URL, "mock_token", timeout=ANY)
+
+
 def test_invalid_ha_stale_timeout_warns(config_dir):
     """Non-integer HA_STALE_TIMEOUT logs an info warning with the default fallback."""
     with patch("tools.validators.stale_sensors.HAClient") as mock_class:
@@ -1033,6 +1073,7 @@ def test_non_sensor_domain_skipped(config_dir):
     states = [
         {
             "entity_id": "light.x",
+            "state": "on",
             "last_updated": "2026-06-24T20:00:00+00:00",
             "attributes": {},
         }
@@ -1041,7 +1082,25 @@ def test_non_sensor_domain_skipped(config_dir):
         "tools.validators.stale_sensors.HAClient",
         return_value=_mock_states(states),
     ):
-        assert StaleSensorValidator(str(config_dir)).validate_all() is True
+        v = StaleSensorValidator(str(config_dir))
+        assert v.validate_all() is True
+        assert v.stale_entities == []
+
+
+@pytest.mark.parametrize(
+    ("domain", "named"), [("binary_sensors", True), ("binary_sensor", False)]
+)
+def test_domain_without_entities_is_named(config_dir, domain, named):
+    """A misspelled domain passes, but the user is told that it matched nothing."""
+    v, result = _run_stale_validation(
+        config_dir,
+        [],
+        [{"entity_id": "binary_sensor.x", "state": "off", "attributes": {}}],
+        datetime(2026, 6, 25, 21, 0, 0, tzinfo=UTC),
+        only_domains={domain},
+    )
+    assert result is True
+    assert any(domain in line for line in v.info) is named
 
 
 def test_sensor_with_unparseable_baseline_skipped(config_dir):
@@ -1049,6 +1108,7 @@ def test_sensor_with_unparseable_baseline_skipped(config_dir):
     states = [
         {
             "entity_id": "sensor.x",
+            "state": "21.5",
             "last_updated": "garbage",
             "attributes": {},
         }
@@ -1057,7 +1117,10 @@ def test_sensor_with_unparseable_baseline_skipped(config_dir):
         "tools.validators.stale_sensors.HAClient",
         return_value=_mock_states(states),
     ):
-        assert StaleSensorValidator(str(config_dir)).validate_all() is True
+        v = StaleSensorValidator(str(config_dir))
+        assert v.validate_all() is True
+        assert v.stale_entities == []
+        assert_diagnostic(v, "warnings", "Failed to parse string timestamp")
 
 
 # Binary sensor without heartbeat: use only_domains so the default sensor filter
@@ -1065,10 +1128,11 @@ def test_sensor_with_unparseable_baseline_skipped(config_dir):
 
 
 def test_binary_sensor_without_heartbeat_skipped(config_dir):
-    """A binary sensor without last_seen/last_reported is skipped."""
+    """A binary sensor without last_seen is skipped."""
     states = [
         {
             "entity_id": "binary_sensor.x",
+            "state": "off",
             "last_updated": "2026-06-24T20:00:00+00:00",
             "attributes": {},
         }
@@ -1079,6 +1143,7 @@ def test_binary_sensor_without_heartbeat_skipped(config_dir):
     ):
         v = StaleSensorValidator(str(config_dir), only_domains={"binary_sensor"})
         assert v.validate_all() is True
+        assert v.stale_entities == []
 
 
 def test_fail_on_stale_ignores_non_staleness_warnings(config_dir):
@@ -1149,13 +1214,14 @@ def test_ignore_restored_true_skips_restored_entities(config_dir):
         [
             {
                 "entity_id": "sensor.restored_temp",
-                "state": "21.5",
+                "state": "unavailable",
                 "last_updated": "2026-06-24T20:00:00+00:00",
                 "attributes": {"restored": True},
             }
         ],
         datetime(2026, 6, 25, 21, 0, 0, tzinfo=UTC),
         ignore_restored=True,
+        fail_on_stale=True,
     )
     assert result is True
     assert_no_diagnostic(v, "warnings")
@@ -1188,6 +1254,25 @@ def test_last_changed_and_last_updated_uses_older_timestamp(config_dir):
     assert result is True
     assert_diagnostic(v, "warnings", "sensor.test_temp")
     assert_diagnostic(v, "warnings", "stale")
+
+
+def test_steady_value_is_judged_by_its_last_value_change(config_dir):
+    """HA caches the JSON of a state, so its last_reported can be out of date."""
+    now = datetime(2026, 6, 25, 21, 0, 0, tzinfo=UTC)
+    changed = now - timedelta(hours=48)
+    state = State(
+        "sensor.battery",
+        "100",
+        last_changed=changed,
+        last_reported=now - timedelta(minutes=1),
+        last_updated=changed,
+    )
+    v, result = _run_stale_validation(
+        config_dir, [], [json.loads(state.as_dict_json)], now
+    )
+    assert result is True
+    assert_diagnostic(v, "warnings", "Last value change was 48.0 hours ago")
+    assert_no_diagnostic(v, "warnings", "Last update was")
 
 
 def test_strict_boundary_not_flagged(config_dir):

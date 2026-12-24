@@ -1,6 +1,8 @@
 """Tests for tools/common.py - shared utilities."""
 
 import argparse
+import errno
+import multiprocessing
 import os
 from io import StringIO
 from pathlib import Path
@@ -45,6 +47,7 @@ from tools.common import (
         ("!include_dir_list", "mydir"),
         ("!input", "sensor_name"),
         ("!secret", "api_key"),
+        ("!env_var", "HOUSE_NAME Test"),
     ],
 )
 def test_ha_tag_loader(tag, argument):
@@ -62,10 +65,16 @@ def test_ha_tag_loader(tag, argument):
         ),
         ("# comment\nTEST_VAR=value\n", "TEST_VAR", "value"),
         ("\n\nTEST_EMPTY=works\n\n", "TEST_EMPTY", "works"),
+        ("export A=1\n", "A", "1"),
+        ("A=tok # comment\n", "A", "tok"),
+        ('A="a # b" # comment\n', "A", "a # b"),
+        ("A=ab#cd\n", "A", "ab#cd"),
+        ("A= # comment\n", "A", ""),
+        ("\ufeffA=1\n", "A", "1"),
     ],
 )
 def test_load_env_file_parses(content, key, expected, tmp_path, monkeypatch):
-    """Parametrized: normal values, comments, and empty lines."""
+    """Parametrized: normal values, comments, export, a BOM, and empty lines."""
     (tmp_path / ".env").write_text(content)
     fake = tmp_path / "tools" / "common.py"
     fake.parent.mkdir()
@@ -121,6 +130,11 @@ class TestGetHAConfig:
             "WARN: HA_REQUEST_TIMEOUT must be an integer, "
             "got 'not-a-number'; using 10\n"
         )
+
+    def test_strips_the_line_ending_of_an_exported_token(self, monkeypatch):
+        monkeypatch.setenv("HA_TOKEN", "tok\r")
+
+        assert get_ha_config()[1] == "tok"
 
 
 class TestValidateHAURL:
@@ -448,6 +462,29 @@ class TestLoadYamlChecked:
         assert data is None
         assert any("nonexistent.yaml" in e for e in v.errors)
 
+    @pytest.mark.skipif(
+        not yaml.__with_libyaml__, reason="only the C parser accepts these tabs"
+    )
+    def test_tab_as_separator_is_accepted(self, tmp_path):
+        f = tmp_path / "tab.yaml"
+        f.write_text("mode: single\t# note\n", encoding="utf-8")
+        v = _ConcreteValidator(str(tmp_path))
+        assert v.load_yaml_checked(f) == ({"mode": "single"}, True)
+
+    def test_tab_as_indentation_is_a_syntax_error(self, tmp_path):
+        f = tmp_path / "tab.yaml"
+        f.write_text("a:\n\tb: 1\n", encoding="utf-8")
+        v = _ConcreteValidator(str(tmp_path))
+        assert v.load_yaml_checked(f) == (None, False)
+        assert any("YAML syntax error" in e for e in v.errors)
+
+    def test_impossible_date_names_the_file(self, tmp_path):
+        f = tmp_path / "date.yaml"
+        f.write_text("a: 2026-02-30\n", encoding="utf-8")
+        v = _ConcreteValidator(str(tmp_path))
+        assert v.load_yaml_checked(f) == (None, False)
+        assert any("date.yaml: Invalid YAML value" in e for e in v.errors)
+
 
 class TestArgparseTypes:
     """Argparse integer and float types enforce their documented bounds."""
@@ -533,6 +570,28 @@ class TestM5LoadEnvFile:
         finally:
             os.environ.pop("HA_URL", None)
 
+    @pytest.mark.parametrize(
+        ("shell_value", "expected"), [(None, "new"), ("FROM_SHELL", "FROM_SHELL")]
+    )
+    def test_last_line_wins_but_not_over_the_shell(
+        self, tmp_path, monkeypatch, shell_value, expected
+    ):
+        env_file = tmp_path / ".env"
+        env_file.write_text("HA_TOKEN=old\nHA_TOKEN=new\n")
+        monkeypatch.setenv("HA_TOKEN", shell_value or "")
+        if shell_value is None:
+            monkeypatch.delenv("HA_TOKEN")
+        load_env_file(env_file)
+        assert os.environ["HA_TOKEN"] == expected
+
+    def test_other_encoding_does_not_stop_every_command(self, tmp_path, monkeypatch):
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(b"# K\xfcche\nHA_TOKEN=tok\n")
+        monkeypatch.setenv("HA_TOKEN", "")
+        monkeypatch.delenv("HA_TOKEN")
+        load_env_file(env_file)
+        assert os.environ["HA_TOKEN"] == "tok"
+
 
 class TestAtomicWriteText:
     """Tests for the shared atomic-write helper."""
@@ -547,7 +606,7 @@ class TestAtomicWriteText:
 
         target = tmp_path / "out.json"
         atomic_write_text(target, "content")
-        assert not (tmp_path / "out.json.tmp").exists()
+        assert list(tmp_path.glob("*.tmp")) == []
 
     def test_overwrites_existing_file(self, tmp_path):
 
@@ -576,20 +635,23 @@ class TestAtomicWriteText:
         atomic_write_text(target, "new content")
 
         assert target.read_text() == "original"
-        assert not (tmp_path / "out.json.tmp").exists()
+        assert list(tmp_path.glob("*.tmp")) == []
 
     def test_fsyncs_temporary_file_before_replacement(self, tmp_path, monkeypatch):
 
         target = tmp_path / "out.json"
-        fsynced = []
+        calls = []
+        real_replace = common.os.replace
 
-        def record_fsync(fd):
-            fsynced.append(fd)
+        def record_replace(*args, **kwargs):
+            calls.append("replace")
+            return real_replace(*args, **kwargs)
 
-        monkeypatch.setattr(common.os, "fsync", record_fsync)
+        monkeypatch.setattr(common.os, "fsync", lambda _fd: calls.append("fsync"))
+        monkeypatch.setattr(common.os, "replace", record_replace)
         assert atomic_write_text(target, "content") is True
 
-        assert len(fsynced) == 1
+        assert calls == ["fsync", "replace"]
         assert target.read_text() == "content"
 
     def test_warns_on_oserror(self, tmp_path, monkeypatch, capsys):
@@ -604,6 +666,37 @@ class TestAtomicWriteText:
         captured = capsys.readouterr()
         assert "WARN" in captured.err
         assert str(target) in captured.err
+
+    def test_symbolic_link_to_another_file_system_stays(self, tmp_path, monkeypatch):
+        target = tmp_path / "real" / "out.json"
+        target.parent.mkdir()
+        link = tmp_path / "link.json"
+        link.symlink_to(target)
+        real_replace = common.os.replace
+
+        def replace_in_one_folder(source, destination):
+            # A real rename cannot move a file to another file system.
+            if Path(source).parent != Path(destination).parent:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(source, destination)
+
+        monkeypatch.setattr(common.os, "replace", replace_in_one_folder)
+        assert atomic_write_text(link, "new") is True
+
+        assert link.is_symlink()
+        assert target.read_text() == "new"
+
+    def test_processes_that_write_one_file_do_not_clash(self, tmp_path):
+        target = tmp_path / "out.json"
+        texts = ["short", "long" * 10_000]
+        with multiprocessing.get_context("spawn").Pool(4) as pool:
+            jobs = [
+                pool.apply_async(atomic_write_text, (target, text))
+                for text in texts * 50
+            ]
+            for job in jobs:
+                assert job.get(timeout=60)
+                assert target.read_text() in texts
 
 
 class TestStatusLine:
@@ -629,6 +722,41 @@ class TestStatusLine:
 
     def test_pass_without_duration_or_cached(self):
         assert status_line("Stale sensor", passed=True) == "PASS Stale sensor"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("bad key at 'a.b'. Got 'FAKE'", "bad key at 'a.b'. Got ..."),
+        ("bad key at 'a.b'. Got 1234", "bad key at 'a.b'. Got ..."),
+        ("bad key at 'a.b'. Got 'Hi. Got FAKE'", "bad key at 'a.b'. Got ..."),
+        ("expected str at 'a.b'. Got True", "expected str at 'a.b'. Got True"),
+        ("alias 'Forgot [x] door': bad key", "alias 'Forgot [x] door': bad key"),
+        (
+            "line 3: bad url 'a', got 'FAKE'\nline 5: bad port 'b', got 99999",
+            "line 3: bad url 'a', got ...\nline 5: bad port 'b', got ...",
+        ),
+        (
+            "B with inputs {'c': 'FAKE'}: bad key at 'a'. Got {'m': '{{ x }}: FAKE'}",
+            "B with inputs ...: bad key at 'a'. Got ...",
+        ),
+        ("B with inputs {'c': 'FAKE', 'm': 'Hi. Got it'}: bad", "B with inputs ..."),
+        (
+            "bad (expected token ',', got 'string') at 'a.b'. Got \"{{ x 'FAKE' }}\"",
+            "bad (expected token ',', got 'string') at 'a.b'. Got ...",
+        ),
+        (
+            "bad (expected token ',', got 'string') for 'a', got \"{{ x 'FAKE' }}\"",
+            "bad (expected token ',', got 'string') for 'a', got ...",
+        ),
+        (
+            "B with inputs {'m': '{{ x }}: hi', 'c': 'FAKE'}: bad key",
+            "B with inputs ...: bad key",
+        ),
+    ],
+)
+def test_hide_quoted_yaml(text, expected):
+    assert tools_common.hide_quoted_yaml(text) == expected
 
 
 class TestAddPrettyArg:

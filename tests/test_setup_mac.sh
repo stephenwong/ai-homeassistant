@@ -45,10 +45,13 @@ test_read_env_value() {
     local env_file="$TEST_ROOT/read.env"
 
     printf 'HA_URL=http://first.example\nHA_URL=http://second.example\n' > "$env_file"
-    assert_equal "http://first.example" "$(read_env_value "$env_file" HA_URL)" \
-        "read_env_value returns the first matching value"
+    assert_equal "http://second.example" "$(read_env_value "$env_file" HA_URL)" \
+        "read_env_value returns the last matching value"
     assert_equal "" "$(read_env_value "$env_file" HA_MCP_URL)" \
         "read_env_value returns empty for a missing key"
+    printf 'HA_URL=http://first.example\nHA_URL=' > "$env_file"
+    assert_equal "" "$(read_env_value "$env_file" HA_URL)" \
+        "read_env_value returns an empty last value without a newline"
 }
 
 test_prerequisites_preserve_macos_check() {
@@ -133,6 +136,36 @@ EOF
     ) >/dev/null
     [[ ! -e "$work_dir/.ha-mcp-url" ]] || \
         fail "configure_environment should remove an invalid HA_MCP_URL file"
+
+    # make and the Python tools use the last of two lines, so setup must keep that one.
+    printf 'HA_URL=http://old.example:8123\nHA_URL=http://new.example:8123\n' > "$work_dir/.env"
+    (
+        cd "$work_dir"
+        PATH="$bin_dir:$PATH" configure_environment <<< $'homeassistant.local\n\n'
+    ) >/dev/null
+    assert_equal "http://new.example:8123" "$(read_env_value "$work_dir/.env" HA_URL)" \
+        "configure_environment should keep the last of two HA_URL lines"
+
+    # The last line wins, so a new token in the first line alone would have no effect.
+    printf 'HA_TOKEN=old\nHA_TOKEN=older\n' > "$work_dir/.env"
+    (
+        cd "$work_dir"
+        PATH="$bin_dir:$PATH" configure_environment <<< $'homeassistant.local\n\nnew-token'
+    ) >/dev/null
+    assert_equal $'HA_TOKEN=new-token\nHA_TOKEN=new-token' "$(grep '^HA_TOKEN=' "$work_dir/.env")" \
+        "configure_environment should write a new token into every HA_TOKEN line"
+
+    # The example address must neither be copied nor replace a real one.
+    cp "$REPO_ROOT/.env.example" "$work_dir/.env"
+    (
+        cd "$work_dir"
+        PATH="$bin_dir:$PATH" configure_environment <<< $'homeassistant.local\n\n'
+        [[ ! -e .ha-mcp-url ]] || fail "configure_environment should not copy the example URL"
+        echo "http://192.0.2.10:9583/private_real" > .ha-mcp-url
+        PATH="$bin_dir:$PATH" configure_environment <<< $'homeassistant.local\n\n'
+    ) >/dev/null
+    assert_equal "http://192.0.2.10:9583/private_real" "$(< "$work_dir/.ha-mcp-url")" \
+        "configure_environment should keep a real URL when .env has the example URL"
 }
 
 test_configure_ssh() {

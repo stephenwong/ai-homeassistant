@@ -105,7 +105,7 @@ uv run python tools/ha_cli.py edit automations "Hallway Motion Lights"
 uv run python tools/ha_cli.py edit automations --add '{"alias":"Garage Open Alert","trigger":[],"action":[]}'
 
 # 4. Modify fields without retyping the whole automation
-uv run python tools/ha_cli.py edit automations "Hallway Motion Lights" --set mode=restart icon=mdi:motion-sensor
+uv run python tools/ha_cli.py edit automations "Hallway Motion Lights" --set mode=restart description="Hallway lights on motion"
 
 # 5. Remove an automation cleanly
 uv run python tools/ha_cli.py edit automations "Old Test Automation" --remove

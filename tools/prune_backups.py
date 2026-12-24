@@ -9,6 +9,7 @@ Retention rules:
 """
 
 import argparse
+import io
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Mapping
@@ -17,7 +18,12 @@ from pathlib import Path
 from typing import TextIO, TypedDict
 
 from tools import backup_common
-from tools.backup_common import BackupRecord, changelog_path_for, get_backups
+from tools.backup_common import (
+    BackupRecord,
+    changelog_path_for,
+    get_backups,
+    load_backup_dir,
+)
 from tools.common import non_negative_int
 
 RECENT_MAX_AGE_DAYS = 7
@@ -125,12 +131,15 @@ def _clean_orphaned_changelogs(dry_run: bool = False) -> list[Path]:
     """Remove orphaned changelogs and return the paths initially discovered."""
     orphans = _find_orphaned_changelogs()
     if orphans:
+        backups = get_backups()
         print(f"\nOrphaned changelogs: {len(orphans)}", file=sys.stderr)
         for orphan in orphans:
             if dry_run:
                 print(f"  Would delete: {orphan.name}", file=sys.stderr)
             else:
                 try:
+                    # An interrupted run may have deleted only the archive.
+                    _append_to_next_kept(orphan, backups)
                     orphan.unlink()
                 except OSError as e:
                     print(
@@ -213,7 +222,21 @@ def _validate_deletion_safety(
     return None
 
 
-def _delete_backups(to_delete: list[BackupRecord]) -> int:
+def _append_to_next_kept(source: Path, to_keep: list[BackupRecord]) -> None:
+    """Append a deleted backup's changelog to that of the next kept backup, once."""
+    # The names contain the date, so they sort by time.
+    later = [p for p in map(changelog_path_for, to_keep) if p.name > source.name]
+    if not later:
+        return
+    target = min(later)
+    if source.is_file() and target.is_file():
+        text = source.read_bytes()
+        if text not in target.read_bytes():
+            with target.open("ab") as f:
+                f.write(b"\n" + text)
+
+
+def _delete_backups(to_delete: list[BackupRecord], to_keep: list[BackupRecord]) -> int:
     """Delete each backup and its changelog sibling; return error count."""
     errors = 0
     for backup in to_delete:
@@ -225,6 +248,7 @@ def _delete_backups(to_delete: list[BackupRecord]) -> int:
             continue
         try:
             changelog_path = changelog_path_for(backup)
+            _append_to_next_kept(changelog_path, to_keep)
             changelog_path.unlink(missing_ok=True)
         except OSError as e:
             print(
@@ -255,7 +279,7 @@ def _print_backup_list(
     file: TextIO = sys.stdout,
 ) -> int:
     """Print formatted backup entries with a header and return total size in bytes."""
-    print(header, file=sys.stderr)
+    print(header, file=file)
     total_size = 0
     for backup in sorted(backups, key=lambda x: x["timestamp"], reverse=reverse):
         stats = _backup_size_and_age(backup, now)
@@ -323,7 +347,10 @@ def main(argv: list[str] | None = None) -> int:
     backups = get_backups()
 
     if not backups:
-        print("(no backups found — nothing to prune)", file=sys.stderr)
+        print(
+            f"(no backups found in {backup_common.BACKUP_DIR} — nothing to prune)",
+            file=sys.stderr,
+        )
         return int(not _clean_orphans_and_check(dry_run=not apply_deletes))
 
     print(f"\nFound {len(backups)} backup(s)", file=sys.stderr)
@@ -345,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
 
         if apply_deletes:
-            errors = _delete_backups(to_delete)
+            errors = _delete_backups(to_delete, to_keep)
 
             if errors:
                 print(
@@ -366,4 +393,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+    load_backup_dir()
     raise SystemExit(main())

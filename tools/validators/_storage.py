@@ -53,6 +53,7 @@ def load_storage_registry(
     *,
     list_key: str,
     key_field: str,
+    extra_list_key: str | None = None,
 ) -> dict[str, JSONObject]:
     """Read a HA ``.storage/`` registry JSON and index items by *key_field*.
 
@@ -68,6 +69,8 @@ def load_storage_registry(
             (e.g. ``"entities"``, ``"devices"``, ``"areas"``).
         key_field: Item field to use as the result-dict key
             (e.g. ``"entity_id"``, ``"id"``).
+        extra_list_key: Optional second list to index as well, such as
+            ``"child_devices"``. Older registry files may lack it.
 
     Returns:
         Dict mapping ``item[key_field]`` → item dict. Empty dict when the
@@ -90,6 +93,11 @@ def load_storage_registry(
     items = envelope[list_key]
     if not isinstance(items, list):
         raise ValueError(f"{storage_path}: 'data.{list_key}' must be a list")
+    if extra_list_key is not None and extra_list_key in envelope:
+        extra_items = envelope[extra_list_key]
+        if not isinstance(extra_items, list):
+            raise ValueError(f"{storage_path}: 'data.{extra_list_key}' must be a list")
+        items = [*items, *extra_items]
 
     result: dict[str, JSONObject] = {}
     for item in items:

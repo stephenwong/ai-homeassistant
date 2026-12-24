@@ -293,7 +293,7 @@ uv run python tools/ha_cli.py edit automations "Turn on Alarm"
 uv run python tools/ha_cli.py edit automations --add '{"id": "new_automation", "alias": "New Automation", "triggers": [], "conditions": [], "actions": []}'
 
 # Update fields on an existing automation
-uv run python tools/ha_cli.py edit automations "Turn on Alarm" --set mode=single icon=mdi:shield
+uv run python tools/ha_cli.py edit automations "Turn on Alarm" --set mode=single description="Arms the alarm at night"
 ```
 
 **Validation is NOT automatic** (post-edit hooks were removed). Always run `make validate` explicitly after editing — see Phase 5. Confirm `configuration.yaml` includes the file being edited (`automation: !include automations.yaml` and `script: !include scripts.yaml`) before deployment.
@@ -314,8 +314,8 @@ make push
 - Duplicate automation IDs
 - Service reference validity (warns on unknown, errors on malformed)
 - Jinja2 template rendering (errors on syntax, warns on runtime context)
-- Stale sensor detection (warns by default; `HA_STALE_FAIL=1` or `--fail-on-stale` to fail)
-- Official HA configuration validation
+- Stale sensor detection (warns by default; `HA_STALE_FAIL=1` to fail, or `uv run python tools/ha_cli.py stale-sensors --fail-on-stale` for this check alone)
+- Official HA configuration validation (only warns on an unknown trigger, condition, integration, or platform name; read these warnings before `make push`, because HA disables an automation with a mistyped trigger name)
 
 **Post-deploy verification:**
 - Check `last_triggered` after testing with `ha_get_state("automation.X", fields=["state", "attributes"], attribute_keys=["last_triggered"])`
@@ -345,7 +345,7 @@ make push
 | Using `device_id` for a regular sensor/button trigger | Prefer a stable `entity_id`; for ZHA stateless buttons use `zha_event` with `device_ieee`, while Z2M autodiscovered device triggers are acceptable |
 | Adding `enabled: false` as a top-level automation key | Disable the automation with `automation.turn_off` or the entity registry; `enabled` is valid on individual triggers, conditions, and actions, not at the automation root |
 | Creating a template sensor or binary sensor before checking helpers | Prefer a built-in helper or a UI/config-flow Template Helper; use YAML `template:` only when explicitly requested or no managed path exists |
-| `ha_cli edit --add` writes JSON strings as bare YAML (`to: on` can be parsed as a boolean) | After `--add`, re-read with `ha_cli edit automations "Name"` and quote boolean-like state strings (`on`/`off`/`yes`/`no`/`true`/`false`) when a string is intended, then `make validate`. Preserve unquoted `to: null` or `from: null` when the state-trigger wildcard that ignores attribute-only changes is intended. |
+| Writing a state as a JSON boolean in `ha_cli edit --add` (`"to": true`) | Write states as JSON strings (`"to": "on"`); `ha_cli edit` adds the YAML quotes itself. Use JSON `null` for `to` or `from` when the state-trigger wildcard that ignores attribute-only changes is intended. |
 | `camera.snapshot` to file + `allowlist_external_dirs` fails local validator (no `/config` on dev box) | The `/api/camera_proxy/camera.xxx` automatic-snapshot attachment is Android Companion-app guidance, not a universal notification path. For cross-platform notifications, write to an allowed `/config/www` path and use its `/local/...` URL; ensure the receiving device can reach it. |
 | `Edit` tool fails on indentation mismatch | Always `Read` exact lines immediately before `Edit` — don't reuse a stale view |
 

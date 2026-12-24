@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -320,7 +321,7 @@ class TestM2AtomicSaveCache:
         cache_dir = tmp_path / ".cache" / "validators"
         files = [p.name for p in cache_dir.iterdir()]
         assert files == ["TestValidator.json"]
-        assert not (cache_dir / "TestValidator.json.tmp").exists()
+        assert list(cache_dir.glob("*.tmp")) == []
 
     def test_save_cache_atomic_on_dump_failure(self, tmp_path, monkeypatch):
         """If json.dump raises mid-write, the existing cache is not truncated."""
@@ -344,7 +345,7 @@ class TestM2AtomicSaveCache:
         # Original cache must be intact (atomic write).
         assert cache_file.read_text() == original_contents
         # And no .tmp left behind.
-        assert not (cache_file.with_suffix(".json.tmp")).exists()
+        assert list(cache_file.parent.glob("*.tmp")) == []
 
     def test_load_cache_succeeds_after_transient_json_error(
         self, tmp_path, monkeypatch, cache_record
@@ -392,6 +393,18 @@ class TestComputeHashStatus:
         assert isinstance(digest, str)
         assert len(digest) == 64
         assert complete is True
+
+    def test_file_name_that_is_not_utf8(self, tmp_path):
+        path = tmp_path / os.fsdecode(b"caf\xe9.yaml")
+        try:
+            path.write_text("a: 1")
+        except OSError:
+            pytest.skip("this file system accepts only UTF-8 names")
+        before, complete = compute_hash_status(tmp_path, ["*.yaml"])
+        assert complete is True
+
+        path.write_text("a: 2")
+        assert compute_hash(tmp_path, ["*.yaml"]) != before
 
     def test_compute_hash_delegates_to_compute_hash_status(self, tmp_path):
         f = tmp_path / "test.yaml"

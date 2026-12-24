@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Stale sensor diagnostic validator for Home Assistant.
 
 Queries the live HA REST API for states, filters out disabled/hidden entities and
@@ -10,7 +9,13 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
-from tools.common import HARequestError, get_env_int, load_env_file
+from tools.common import (
+    HAAuthError,
+    HARequestError,
+    get_env_int,
+    get_ha_config,
+    load_env_file,
+)
 from tools.ha.client import HAClient
 from tools.validators._storage import (
     is_entity_disabled,
@@ -155,7 +160,9 @@ class StaleSensorValidator(ValidatorBase):
                 return None
 
         if isinstance(value, str):
-            dt = self._parse_iso_string(value)
+            # Python reads some 13-digit epoch values as a compact ISO date.
+            is_epoch = value.isdecimal() and len(value) >= 10
+            dt = None if is_epoch else self._parse_iso_string(value)
             if dt is not None:
                 return dt
             try:
@@ -195,23 +202,18 @@ class StaleSensorValidator(ValidatorBase):
         attrs = raw_attrs or {}
         if attrs.get("restored") is True:
             if not self.ignore_restored:
-                self.warnings.append(
+                self._record_stale(
+                    entity_id,
                     f"{entity_id}: Entity has 'restored' status at HA startup. "
-                    "Real hardware state is unknown."
+                    "Real hardware state is unknown.",
                 )
             return None
 
         return domain, entity_id, attrs
 
     def _heartbeat_timestamp(self, attrs: dict[str, Any]) -> datetime | None:
-        """Choose the newest available radio heartbeat timestamp."""
-        heartbeat_ts = None
-        for key in ("last_seen", "last_reported"):
-            val = attrs.get(key)
-            parsed = self.parse_timestamp(val)
-            if parsed and (heartbeat_ts is None or parsed > heartbeat_ts):
-                heartbeat_ts = parsed
-        return heartbeat_ts
+        """Return the radio heartbeat timestamp when the device sends one."""
+        return self.parse_timestamp(attrs.get("last_seen"))
 
     def _baseline_timestamp(
         self, state: dict[str, Any], heartbeat_ts: datetime | None
@@ -291,9 +293,10 @@ class StaleSensorValidator(ValidatorBase):
             elapsed_hours = delta.total_seconds() / 3600.0
 
             if elapsed_hours > self.threshold_hours:
+                measured = "value change" if heartbeat_ts is None else "heartbeat"
                 self._record_stale(
                     entity_id,
-                    f"{entity_id}: Stale state detected. Last update was "
+                    f"{entity_id}: Stale state detected. Last {measured} was "
                     f"{elapsed_hours:.1f} hours ago (limit: {self.threshold_hours}h).",
                 )
 
@@ -307,14 +310,12 @@ class StaleSensorValidator(ValidatorBase):
 
         ``None`` is an explicit skip result for missing credentials, an
         unreachable API, or an unexpected response shape. The caller keeps
-        staleness policy separate from this live I/O boundary.
+        staleness policy separate from this live I/O boundary. ``HAAuthError``
+        propagates, because a refused token is not an offline server.
         """
-        url = os.getenv("HA_URL")
-        token = os.getenv("HA_TOKEN")
-        if not url or not token:
-            self.info.append(
-                "Skipped stale sensor validation: HA_URL or HA_TOKEN not set."
-            )
+        url, token, _ = get_ha_config()
+        if not token:
+            self.info.append("Skipped stale sensor validation: HA_TOKEN not set.")
             return None
 
         timeout_val, warn = get_env_int("HA_STALE_TIMEOUT", 2)
@@ -324,6 +325,8 @@ class StaleSensorValidator(ValidatorBase):
         try:
             client = HAClient(url, token, timeout=timeout_val)
             states = client.get_json("/api/states")
+        except HAAuthError:
+            raise
         except (HARequestError, OSError) as e:
             self.info.append(f"Skipped stale sensor validation: API unreachable - {e}")
             return None
@@ -365,7 +368,12 @@ class StaleSensorValidator(ValidatorBase):
                 "true",
                 "yes",
             )
-        states = self._fetch_live_states()
+        try:
+            states = self._fetch_live_states()
+        except HAAuthError as e:
+            diagnostics = self.errors if fail_on_stale else self.warnings
+            diagnostics.append(f"Stale sensor check could not read states: {e}")
+            return not fail_on_stale
         if states is None:
             return True
 
@@ -373,6 +381,14 @@ class StaleSensorValidator(ValidatorBase):
         current_time = self._get_current_time()
 
         self._scan_states(states, registry, current_time)
+
+        present = {
+            state["entity_id"].split(".", 1)[0]
+            for state in states
+            if isinstance(state, dict) and isinstance(state.get("entity_id"), str)
+        }
+        for domain in sorted(self.only_domains - present):
+            self.info.append(f"No entities in domain {domain!r}; nothing was checked.")
 
         if fail_on_stale and self.stale_entities:
             self.errors.append(

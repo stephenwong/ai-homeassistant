@@ -5,6 +5,7 @@ Comprehensive testing of various API endpoints and entity operations.
 Combines functionality from multiple diagnostic scripts.
 """
 
+import argparse
 import json
 import sys
 from typing import TypedDict
@@ -33,6 +34,11 @@ def get_config() -> DiagnosticConfig:
     }
 
 
+def _keep_token(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """Auth hook that keeps requests from replacing the token with a netrc login."""
+    return request
+
+
 def _request(
     ha_url: str,
     token: str,
@@ -58,9 +64,16 @@ def _request(
         )
     )
     if payload is None:
-        return requests.request(method, url, headers=headers, timeout=request_timeout)
+        return requests.request(
+            method, url, headers=headers, timeout=request_timeout, auth=_keep_token
+        )
     return requests.request(
-        method, url, headers=headers, timeout=request_timeout, json=payload
+        method,
+        url,
+        headers=headers,
+        timeout=request_timeout,
+        json=payload,
+        auth=_keep_token,
     )
 
 
@@ -82,10 +95,18 @@ def _request_with_failure_handling(
     request_timeout,
     error_prefix,
     sentinel,
+    payload=None,
 ):
     """Make a request, reporting failures and returning the probe sentinel."""
     try:
-        return _request(ha_url, token, endpoint, request_timeout=request_timeout)
+        return _request(
+            ha_url,
+            token,
+            endpoint,
+            method="GET" if payload is None else "POST",
+            request_timeout=request_timeout,
+            payload=payload,
+        )
     except requests.RequestException as error:
         print(f"{error_prefix} Exception: {error}")
         return sentinel
@@ -142,6 +163,8 @@ def test_api_endpoints(ha_url, token, request_timeout: int = DEFAULT_HA_TIMEOUT)
             request_timeout=request_timeout,
             error_prefix="   ❌",
             sentinel=None,
+            # Home Assistant accepts only POST here; rendering changes nothing.
+            payload={"template": "{{ 1 }}"} if endpoint == "/api/template" else None,
         )
         if response is None:
             continue
@@ -326,6 +349,11 @@ def main():
         print("   Create a .env file with: HA_TOKEN=your_long_lived_access_token")
         return 1
 
+    if not token.isascii() or not token.isprintable():
+        print("❌ HA_TOKEN contains a line break or another invalid character.")
+        print("   Copy it again.")
+        return 1
+
     print(f"🔗 Testing connection to: {ha_url}")
 
     # Test 1: Basic connection
@@ -370,4 +398,5 @@ def main():
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     raise SystemExit(main())

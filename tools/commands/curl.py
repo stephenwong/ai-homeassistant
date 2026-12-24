@@ -23,6 +23,7 @@ import requests
 
 from tools.common import (
     HARequestError,
+    StoreOnce,
     add_output_shape_args,
     add_pretty_arg,
     add_summary_args,
@@ -99,16 +100,18 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         help="HTTP method (default: GET)",
     )
 
-    parser.add_argument("--data", "-d", help="JSON request body")
+    parser.add_argument("--data", "-d", action=StoreOnce, help="JSON request body")
 
     # ---- domain filter / entity filter ----
     parser.add_argument(
         "--domain",
+        action=StoreOnce,
         help="Filter response items by domain (entity_id prefix, e.g. light)",
     )
     # ---- entity filter (single-entity fetch) ----
     parser.add_argument(
         "--entity",
+        action=StoreOnce,
         help="Fetch a single entity by entity_id (e.g. sensor.temperature)",
     )
 
@@ -176,7 +179,7 @@ def _has_collection_output_flags(args: argparse.Namespace) -> bool:
     return any(getattr(args, flag) for flag in _COLLECTION_OUTPUT_FLAGS)
 
 
-def _validate_args(args: argparse.Namespace, summary: bool) -> _CurlRequest:
+def _validate_args(args: argparse.Namespace) -> _CurlRequest:
     """Validate CLI args for curl: conflict checks, entity/domain, endpoint."""
     method = args.method
     endpoint = args.endpoint
@@ -195,13 +198,17 @@ def _validate_args(args: argparse.Namespace, summary: bool) -> _CurlRequest:
             raise _CurlError(
                 "--entity requires endpoint /api/states (or omit endpoint)"
             )
-        if method != "GET" and not summary:
-            print(
-                "WARN: --entity forces GET method (ignoring --method)",
-                file=sys.stderr,
+        if method != "GET":
+            raise _CurlError(
+                "--entity only reads; to write, use the endpoint "
+                f"/api/states/{args.entity} with --method {method}"
             )
         endpoint = f"/api/states/{args.entity}"
-        method = "GET"
+
+    if args.domain is not None and not is_valid_entity_id(f"{args.domain}.x"):
+        raise _CurlError(
+            f"Invalid domain: {args.domain!r} (give one lower-case domain, e.g. light)"
+        )
 
     if args.domain and args.entity:
         raise _CurlError("Cannot combine --domain with --entity")
@@ -259,7 +266,7 @@ def _emit_output(
     args: argparse.Namespace,
     request: _CurlRequest,
     data: Any,
-    raw_text: str,
+    body: bytes,
     json_parsed: bool,
     summary: bool,
 ) -> int:
@@ -273,9 +280,7 @@ def _emit_output(
     _emit_output_warnings(args, summary)
 
     effective_max_chars = _effective_max_chars(args, summary)
-    early_result = _handle_early_output(
-        args, data, raw_text, summary, effective_max_chars
-    )
+    early_result = _handle_early_output(args, data, body, summary, effective_max_chars)
     if early_result is not None:
         return early_result
 
@@ -285,7 +290,7 @@ def _emit_output(
         _warn_first_overcount(data, args.first)
 
     data = _shape_output(data, args, effective_max_chars)
-    _render_output(data, raw_text, args.pretty, json_parsed)
+    _render_output(data, body, args.pretty, json_parsed)
     return 0
 
 
@@ -349,7 +354,7 @@ def _effective_max_chars(args: argparse.Namespace, summary: bool) -> int | None:
 def _handle_early_output(
     args: argparse.Namespace,
     data: Any,
-    raw_text: str,
+    body: bytes,
     summary: bool,
     max_chars: int | None,
 ) -> int | None:
@@ -359,15 +364,31 @@ def _handle_early_output(
     if args.keys:
         return _handle_keys(data, summary=summary, max_chars=max_chars)
     if args.raw:
-        print(raw_text, end="")
+        _write_body(body)
         return 0
     return None
+
+
+def _write_body(body: bytes) -> None:
+    """Write the received bytes unchanged, after any text already printed."""
+    if sys.stdout is None:  # started with standard output closed
+        return
+    sys.stdout.flush()
+    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.flush()
 
 
 def _filter_domain(data: Any, domain: str | None, summary: bool) -> Any:
     """Filter list responses by the requested entity domain."""
     if not domain or not isinstance(data, list):
         return data
+    if data and not any(
+        isinstance(item, dict) and isinstance(item.get("entity_id"), str)
+        for item in data
+    ):
+        raise _CurlError(
+            "--domain needs a list whose items have an entity_id; none has one here"
+        )
     prefix = f"{domain}."
     filtered = [
         item
@@ -394,12 +415,12 @@ def _shape_output(data: Any, args: argparse.Namespace, max_chars: int | None) ->
     )
 
 
-def _render_output(data: Any, raw_text: str, pretty: bool, json_parsed: bool) -> None:
+def _render_output(data: Any, body: bytes, pretty: bool, json_parsed: bool) -> None:
     """Render parsed JSON, falling back to the original response body."""
     if json_parsed:
         print_json(data, pretty=pretty)
     else:
-        print(raw_text, end="")
+        _write_body(body)
 
 
 # ====================================================================
@@ -411,7 +432,7 @@ def run(args: argparse.Namespace) -> int:
     """Execute a curl request.  Returns exit code (0 success, 1 error)."""
     try:
         summary = resolve_summary(args)
-        request = _validate_args(args, summary)
+        request = _validate_args(args)
         client = _build_client()
         # Keep the original object in use so test doubles that do not return
         # themselves from __enter__ still exercise the configured request path.
@@ -423,9 +444,8 @@ def run(args: argparse.Namespace) -> int:
                 raise _CurlError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
             content_type = resp.headers.get("content-type", "")
-            raw_text = resp.text
             looks_like_json = "application/json" in content_type or (
-                raw_text.strip().startswith(("{", "["))
+                resp.text.strip().startswith(("{", "["))
             )
             data = None
             json_parsed = False
@@ -438,7 +458,7 @@ def run(args: argparse.Namespace) -> int:
                     # an invalid JSON body still falls back to its raw text.
                     pass
 
-            return _emit_output(args, request, data, raw_text, json_parsed, summary)
+            return _emit_output(args, request, data, resp.content, json_parsed, summary)
     except _CurlError as e:
         return fail_stderr(str(e))
 

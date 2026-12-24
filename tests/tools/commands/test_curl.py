@@ -1,7 +1,6 @@
 """Tests for tools/commands/curl.py — pure-Python curl subcommand."""
 
 import json
-import time
 from functools import partial
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +19,7 @@ from tools.commands.curl import (
 )
 from tools.common import HARequestError
 from tools.ha.client import HAClient
+from tools.output_shape import _compact_dumps
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -211,6 +211,14 @@ class TestArgparse:
                 )
                 return
         pytest.fail("--no-guard help description not found in output")
+
+    @pytest.mark.parametrize("option", ["--domain", "--entity", "--data", "--pick"])
+    def test_repeated_option_rejected(self, option, capsys):
+        """A second value must not silently replace the first one."""
+        with pytest.raises(SystemExit) as exc:
+            parse(["/api/states", option, "light", option, "switch"])
+        assert exc.value.code == 2
+        assert "given more than once" in capsys.readouterr().err
 
 
 class TestExplicitOutputFlags:
@@ -977,8 +985,8 @@ class TestDomain:
         assert len(result) == 2
         assert all(i["entity_id"].startswith("light.") for i in result)
 
-    def test_domain_empty_domain(self, mock_client, capsys):
-        data = [{"entity_id": "sensor.temp", "state": "25"}]
+    @pytest.mark.parametrize("data", [[{"entity_id": "sensor.temp"}], []])
+    def test_domain_without_matches(self, mock_client, capsys, data):
         mock_client.get.return_value = json_resp(data)
         args = make_args(domain="nonexistent")
         assert curl_cmd.run(args) == 0
@@ -997,6 +1005,7 @@ class TestDomain:
 
     def test_domain_with_first(self, mock_client, capsys):
         data = [
+            {"entity_id": "sensor.x", "state": "1"},
             {"entity_id": "light.a", "state": "on"},
             {"entity_id": "light.b", "state": "off"},
             {"entity_id": "light.c", "state": "unknown"},
@@ -1005,7 +1014,8 @@ class TestDomain:
         args = make_args(domain="light", first=2)
         assert curl_cmd.run(args) == 0
         result = json.loads(capsys.readouterr().out)
-        assert len(result) == 2  # first 2 of the filtered set
+        # first 2 of the filtered set
+        assert [item["entity_id"] for item in result] == ["light.a", "light.b"]
 
     @pytest.mark.parametrize(
         ("flag", "value"),
@@ -1028,11 +1038,31 @@ class TestDomain:
             {"entity_id": "sensor.temp", "state": "25"},
         ]
         mock_client.get.return_value = json_resp(data)
-        args = make_args(endpoint="/api/history/period", domain="light")
+        args = make_args(endpoint="/api/logbook", domain="light")
         assert curl_cmd.run(args) == 0
         result = json.loads(capsys.readouterr().out)
         assert len(result) == 1
         assert result[0]["entity_id"] == "light.kitchen"
+
+    @pytest.mark.parametrize("domain", ["light,switch", "Light", "light.", ""])
+    def test_invalid_domain_errors(self, capsys, domain):
+        with patch("tools.commands.curl.HAClient.from_env"):
+            assert curl_cmd.run(make_args(domain=domain)) == 1
+        assert "Invalid domain" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("endpoint", "data"),
+        [
+            ("/api/services", [{"domain": "light", "services": {"turn_on": {}}}]),
+            ("/api/history/period", [[{"entity_id": "light.a", "state": "on"}]]),
+        ],
+    )
+    def test_domain_without_entity_items_errors(
+        self, mock_client, capsys, endpoint, data
+    ):
+        mock_client.get.return_value = json_resp(data)
+        assert curl_cmd.run(make_args(endpoint=endpoint, domain="light")) == 1
+        assert "entity_id" in capsys.readouterr().err
 
     def test_domain_handles_null_entity_id(self, mock_client, capsys):
         """List items with entity_id: null should not crash."""
@@ -1255,7 +1285,13 @@ class TestGuardrail:
     def test_post_method_no_guardrail(self, mock_client, capsys):
         """POST requests should not trigger the guardrail."""
         mock_client.post.return_value = json_resp({"ok": True})
-        args = make_args(endpoint="/api/states", method="POST", data='{"x": "y"}')
+        args = make_args(
+            endpoint="/api/states",
+            method="POST",
+            data='{"x": "y"}',
+            summary=True,
+            no_summary=False,
+        )
         assert curl_cmd.run(args) == 0
         result = json.loads(capsys.readouterr().out)
         assert result == {"ok": True}
@@ -1274,7 +1310,9 @@ class TestGuardrail:
         """Sub-paths like /api/states/sensor.x should not be guarded."""
         data = {"entity_id": "sensor.test", "state": "on"}
         mock_client.get.return_value = json_resp(data)
-        args = make_args(endpoint="/api/states/sensor.test")
+        args = make_args(
+            endpoint="/api/states/sensor.test", summary=True, no_summary=False
+        )
         assert curl_cmd.run(args) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["entity_id"] == "sensor.test"
@@ -1299,6 +1337,22 @@ class TestRaw:
         args = make_args(raw=True)
         assert curl_cmd.run(args) == 0
         assert capsys.readouterr().out == "raw body"
+
+    @pytest.mark.parametrize("raw", [True, False])
+    def test_binary_body_is_unchanged(self, mock_client, capsysbinary, raw):
+        body = b"\xff\xd8\xff\xe0\r\n\x00\xff"
+        response = response_mock(content_type="image/jpeg")
+        response._content = body
+        mock_client.get.return_value = response
+        args = make_args(endpoint="/api/camera_proxy/camera.front", raw=raw)
+        assert curl_cmd.run(args) == 0
+        assert capsysbinary.readouterr().out == body
+
+    def test_closed_standard_output(self, mock_client, monkeypatch):
+        """Python started with ``>&-`` has no stdout; the request still counts."""
+        mock_client.get.return_value = text_resp("raw body", ct="text/plain")
+        monkeypatch.setattr("sys.stdout", None)
+        assert curl_cmd.run(make_args(raw=True)) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1340,14 +1394,16 @@ class TestMaxCharsInteractions:
         assert "tok" not in err
 
     def test_large_list_does_not_hang(self, mock_client, capsys):
-        """1000+ items must shape in reasonable time (perf guard)."""
+        """1000+ items must not be serialized again and again (perf guard)."""
         data = [{"i": i, "v": "x" * 20} for i in range(2000)]
         mock_client.get.return_value = json_resp(data)
         args = make_args(endpoint="/api/states", max_chars=500)
-        start = time.monotonic()
-        assert curl_cmd.run(args) == 0
-        elapsed = time.monotonic() - start
-        assert elapsed < 3.0, f"shaping took {elapsed:.2f}s (may be slow under CI load)"
+        with patch(
+            "tools.output_shape._compact_dumps", side_effect=_compact_dumps
+        ) as dumps:
+            assert curl_cmd.run(args) == 0
+        serialized = sum(len(_compact_dumps(c.args[0])) for c in dumps.call_args_list)
+        assert serialized < 5 * len(_compact_dumps(data))
 
     def test_headers_are_case_insensitive(self, mock_client, capsys):
         """CaseInsensitiveDict headers should not break response parsing."""
@@ -1375,38 +1431,48 @@ class TestValidateArgs:
     def test_raw_and_pretty_raises_curl_error(self):
         args = self._args(raw=True, pretty=True)
         with pytest.raises(_CurlError, match="Cannot combine --raw with --pretty"):
-            _validate_args(args, summary=False)
+            _validate_args(args)
 
     def test_pick_with_count_raises_curl_error(self):
         args = self._args(pick="state", count=True)
         with pytest.raises(_CurlError, match="Cannot combine --pick"):
-            _validate_args(args, summary=False)
+            _validate_args(args)
 
-    def test_entity_sets_endpoint_and_forces_get(self):
+    def test_entity_sets_endpoint(self):
         args = self._args(entity="sensor.foo")
-        result = _validate_args(args, summary=False)
+        result = _validate_args(args)
         assert result.method == "GET"
         assert result.endpoint == "/api/states/sensor.foo"
         assert args.endpoint is None
 
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+    def test_entity_with_write_method_raises_curl_error(self, method):
+        args = self._args(entity="sensor.foo", method=method)
+        with pytest.raises(_CurlError, match="--entity only reads"):
+            _validate_args(args)
+
+    def test_entity_with_write_method_sends_nothing(self, mock_client):
+        assert curl_cmd.run(self._args(entity="sensor.foo", method="POST")) == 1
+        assert mock_client.method_calls == []
+
     def test_entity_with_invalid_id_raises_curl_error(self):
         args = self._args(entity="not-an-entity-id")
         with pytest.raises(_CurlError, match="Invalid entity_id"):
-            _validate_args(args, summary=False)
+            _validate_args(args)
 
     def test_domain_with_entity_raises_curl_error(self):
         args = self._args(entity="sensor.foo", domain="light")
         with pytest.raises(_CurlError, match="Cannot combine --domain"):
-            _validate_args(args, summary=False)
+            _validate_args(args)
 
     def test_missing_endpoint_raises_curl_error(self):
         args = self._args()
         with pytest.raises(_CurlError, match="endpoint path is required"):
-            _validate_args(args, summary=False)
+            _validate_args(args)
 
     def test_explicit_endpoint_passthrough(self):
         args = self._args(endpoint="/api/services")
-        request = _validate_args(args, summary=False)
+        request = _validate_args(args)
         assert request.method == "GET"
         assert request.endpoint == "/api/services"
 
@@ -1459,7 +1525,7 @@ class TestEmitOutput:
             args,
             _CurlRequest("GET", "/api/any"),
             [1, 2, 3],
-            "[1,2,3]",
+            b"[1,2,3]",
             True,
             summary=False,
         )
@@ -1472,7 +1538,7 @@ class TestEmitOutput:
             args,
             _CurlRequest("GET", "/api/any"),
             None,
-            "raw text here",
+            b"raw text here",
             False,
             summary=False,
         )

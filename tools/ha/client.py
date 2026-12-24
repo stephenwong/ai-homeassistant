@@ -14,6 +14,7 @@ import requests
 
 from tools.common import (
     DEFAULT_HA_TIMEOUT,
+    HAAuthError,
     HARequestError,
     MissingTokenError,
     get_ha_config,
@@ -21,6 +22,7 @@ from tools.common import (
 )
 
 _MAX_RESULT_MESSAGES = 500
+_MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024
 
 
 def _validate_connection(url: str, token: str) -> str:
@@ -29,13 +31,20 @@ def _validate_connection(url: str, token: str) -> str:
     Raises:
         HARequestError: URL is malformed.
         MissingTokenError: Token is empty (also a HARequestError subclass).
+        HAAuthError: Token cannot be sent as a header (same base class).
     """
+    url = url.strip()
     error = validate_ha_url(url)
     if error:
         raise HARequestError(error)
     if not token:
         raise MissingTokenError(
             "HA_TOKEN not found. Set it in .env or the environment."
+        )
+    if not token.isascii() or not token.isprintable():
+        raise HAAuthError(
+            "HA_TOKEN contains a line break or another invalid character. "
+            "Copy it again."
         )
     return url.rstrip("/")
 
@@ -56,7 +65,7 @@ class _BaseHAClient:
         timeout: int = DEFAULT_HA_TIMEOUT,
     ) -> None:
         self.url = _validate_connection(url, token)
-        self.token = token
+        self.token = token.strip()
         self.timeout = timeout
 
     @classmethod
@@ -87,6 +96,8 @@ class HAClient(_BaseHAClient):
         """
         super().__init__(url, token, timeout=timeout)
         self._session = session or requests.Session()
+        # An auth hook keeps requests from replacing the token with a netrc login.
+        self._session.auth = lambda request: request
 
     @property
     def headers(self) -> dict[str, str]:
@@ -113,11 +124,18 @@ class HAClient(_BaseHAClient):
         merged_headers = {**self.headers, **kwargs.pop("headers", {})}
         kwargs.setdefault("timeout", self.timeout)
         try:
-            return getattr(self._session, method.lower())(
+            response = getattr(self._session, method.lower())(
                 url, headers=merged_headers, **kwargs
             )
         except requests.RequestException as e:
             raise HARequestError(f"{method.upper()} {path} failed: {e}") from e
+        # requests repeats a redirected write as a GET, so nothing is written.
+        if method != "GET" and response.history and response.request.method == "GET":
+            raise HARequestError(
+                f"{method.upper()} {path} was redirected to {response.url} and "
+                "repeated as GET. Set HA_URL to the final address."
+            )
+        return response
 
     def get(self, path: str, **kwargs: Any) -> requests.Response:
         """GET ``path`` (e.g. ``/api/states``). Raises HARequestError on failure."""
@@ -142,14 +160,16 @@ class HAClient(_BaseHAClient):
     def get_json(self, path: str, **kwargs: Any) -> Any:
         """GET ``path`` and parse JSON.
 
-        Raises :class:`HARequestError` for non-2xx or non-JSON responses.
+        Raises :class:`HARequestError` for non-2xx or non-JSON responses, and
+        its subclass :class:`HAAuthError` for HTTP 401 and 403.
         """
         response = self.get(path, **kwargs)
         if response.status_code < 200 or response.status_code >= 300:
             snippet = response.content[:200].decode("utf-8", errors="replace")
-            raise HARequestError(
-                f"GET {path} returned HTTP {response.status_code}: {snippet}"
+            error = (
+                HAAuthError if response.status_code in (401, 403) else HARequestError
             )
+            raise error(f"GET {path} returned HTTP {response.status_code}: {snippet}")
         try:
             return response.json()
         except ValueError as e:
@@ -204,8 +224,15 @@ class HAWSClient(_BaseHAClient):
         """
         return asyncio.run(self._command(command_type, **params))
 
+    def _new_session(self) -> aiohttp.ClientSession:
+        """Open a session with our timeout and the system's name lookup (mDNS)."""
+        return aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver()),
+            timeout=aiohttp.ClientTimeout(total=self.timeout),
+        )
+
     async def _command(self, command_type: str, **params: Any) -> Any:
-        session_factory = self._session_factory or aiohttp.ClientSession
+        session_factory = self._session_factory or self._new_session
         ws_timeout = aiohttp.ClientWSTimeout(
             ws_receive=self.timeout, ws_close=self.timeout
         )
@@ -215,10 +242,19 @@ class HAWSClient(_BaseHAClient):
                 session.ws_connect(
                     f"{self._ws_url}/api/websocket",
                     timeout=ws_timeout,
+                    max_msg_size=_MAX_WS_MESSAGE_BYTES,
                 ) as ws,
             ):
                 await self._authenticate(ws)
                 return await self._send_and_receive(ws, command_type, **params)
+        except TimeoutError as e:
+            raise HARequestError(
+                f"no answer from HA WebSocket at {self._ws_url} within {self.timeout}s"
+            ) from e
+        except aiohttp.WSMessageTypeError as e:
+            raise HARequestError(
+                f"HA WebSocket connection to {self._ws_url} was lost: {e}"
+            ) from e
         except (OSError, aiohttp.ClientError, ValueError) as e:
             raise HARequestError(
                 f"cannot connect to HA WebSocket at {self._ws_url}: {e}"

@@ -12,13 +12,16 @@ import difflib
 import functools
 import sys
 import tarfile
+import zlib
 from pathlib import Path
 
 from tools.backup_common import (
     BackupRecord,
     changelog_path_for,
     get_backups,
+    is_secrets_file,
     iter_tarball_file_members,
+    load_backup_dir,
 )
 from tools.common import atomic_write_text
 
@@ -27,7 +30,8 @@ SKIP_PATTERNS = [
     ".storage/",
     "zigbee2mqtt/state.json",
     "zigbee2mqtt/log/",
-    ".db",
+    "zigbee2mqtt/coordinator_backup.json",
+    "/.cache/",
     "__pycache__/",
     ".pyc",
 ]
@@ -39,6 +43,7 @@ INTERESTING_EXTENSIONS = {
     ".sh",
     ".py",
     ".json",
+    ".jinja",
     ".conf",
     ".cfg",
     ".ini",
@@ -48,7 +53,7 @@ INTERESTING_EXTENSIONS = {
 
 def should_include(name: str) -> bool:
     """Check if a file should be included in the diff."""
-    if Path(name).name == "secrets.yaml":
+    if is_secrets_file(name):
         return False
     for pattern in SKIP_PATTERNS:
         if pattern in name:
@@ -66,12 +71,15 @@ def _extract_files_cached(backup_path: Path) -> dict[str, str]:
         for name, extracted in iter_tarball_file_members(backup_path):
             if not should_include(name):
                 continue
+            with extracted:
+                data = extracted.read()
             try:
-                with extracted:
-                    files[name] = extracted.read().decode("utf-8")
+                files[name] = data.decode("utf-8")
             except UnicodeDecodeError:
-                continue
-    except (tarfile.TarError, OSError) as e:
+                if b"\0" in data:  # binary
+                    continue
+                files[name] = data.decode("utf-8", errors="backslashreplace")
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
         raise OSError(f"Could not read {backup_path}: {e}") from e
     return files
 
@@ -138,6 +146,9 @@ def _describe_file_change(
                 "\n".join(diff_lines),
             )
 
+    if current is not None and previous is not None and current != previous:
+        return f"  M {name} (line endings only)", None
+
     return None, None
 
 
@@ -171,6 +182,8 @@ def generate_changelog(
     lines.append(f"Date: {backup['timestamp'].strftime('%Y-%m-%d %H:%M:%S %z')}")
     lines.append("")
 
+    # Previous first, so the two-entry cache still holds it from the last step.
+    previous_files = extract_files(previous_backup["path"]) if previous_backup else {}
     current_files = extract_files(backup["path"])
 
     if not previous_backup:
@@ -180,8 +193,6 @@ def generate_changelog(
             line_count = len(current_files[name].splitlines())
             lines.append(f"  A {name} ({line_count} lines)")
         return "\n".join(lines) + "\n"
-
-    previous_files = extract_files(previous_backup["path"])
 
     changes = _collect_file_changes(current_files, previous_files)
 
@@ -210,6 +221,7 @@ def _write_changelog(
     content = generate_changelog(backup, previous_backup)
     if not atomic_write_text(changelog_file, content):
         raise OSError(f"could not write changelog {changelog_file}")
+    changelog_file.chmod(0o600)
     return changelog_file
 
 
@@ -297,6 +309,13 @@ def main() -> int:
         print(f"Backup not found: {args.backup}", file=sys.stderr)
         return 1
 
+    if changelog_path_for(target).exists() and not args.force:
+        print(
+            "Changelog already exists; use --force (make: FORCE=1) to overwrite it",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         cl_path = generate_for_backup(target, backups)
     except OSError as e:
@@ -307,4 +326,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    load_backup_dir()
     raise SystemExit(main())

@@ -1,12 +1,18 @@
 """Tests for tools/search_backups.py - backup search utility."""
 
+import os
 import re
+import signal
+import subprocess
+import sys
+import tarfile
+import time
 from datetime import datetime
 from unittest.mock import patch
 
 import pytest
 
-from tests.helpers import make_backup_record, make_tar
+from tests.helpers import copy_tools, make_backup_record, make_damaged_tar, make_tar
 from tools.backup_common import BackupRecord
 from tools.search_backups import (
     _search_file,
@@ -123,6 +129,29 @@ class TestSearchBackup:
         assert matches == []
         assert unreadable is True
 
+    @pytest.mark.parametrize("damage", ["cut", "zeros"])
+    def test_damaged_archive_keeps_matches_and_is_unreadable(self, tmp_path, damage):
+        path = make_damaged_tar(tmp_path, damage)
+        backup = make_backup_record(path, path.name, datetime(2026, 2, 1))
+        matches, unreadable = search_backup(backup, re.compile("needle"))
+        assert unreadable is True
+        assert 0 < len(matches) < 20
+
+    @pytest.mark.parametrize("name", ["secrets.yaml", "zigbee2mqtt/secret.yaml"])
+    def test_default_search_skips_secrets_files(self, tmp_path, name):
+        backup = _make_backup(
+            tmp_path,
+            {
+                "config/configuration.yaml": "password: !secret mqtt_password\n",
+                f"config/{name}": "mqtt_password: example\n",
+            },
+        )
+        pattern = re.compile("mqtt_password")
+        matches, _u = search_backup(backup, pattern)
+        assert [m["file"] for m in matches] == ["config/configuration.yaml"]
+        matches, _u = search_backup(backup, pattern, yaml_only=False)
+        assert len(matches) == 2
+
     def test_multiple_matches_in_file(self, tmp_path):
         backup = _make_backup(
             tmp_path,
@@ -190,6 +219,7 @@ class TestSearchBackupsMainFlow:
     def test_main_files_only(self, tmp_path, capsys, monkeypatch):
         backups = [_make_backup(tmp_path, {"config/test.yaml": "sensor.test\n"})]
         assert _run_main(monkeypatch, backups, "--files-only", "sensor") == 0
+        assert "sensor.test" not in capsys.readouterr().out
 
     def test_main_with_context(self, tmp_path, capsys, monkeypatch):
         backups = [
@@ -199,6 +229,9 @@ class TestSearchBackupsMainFlow:
             )
         ]
         assert _run_main(monkeypatch, backups, "-C", "1", "sensor") == 0
+        out = capsys.readouterr().out
+        assert "before" in out
+        assert "after" in out
 
     def test_main_no_matches(self, tmp_path, capsys, monkeypatch):
         backups = [_make_backup(tmp_path, {"config/test.yaml": "nothing here\n"})]
@@ -208,12 +241,20 @@ class TestSearchBackupsMainFlow:
     def test_main_all_files(self, tmp_path, capsys, monkeypatch):
         backups = [_make_backup(tmp_path, {"config/test.sh": "sensor_match\n"})]
         assert _run_main(monkeypatch, backups, "--all", "sensor_match") == 0
+        assert "config/test.sh:1:sensor_match" in capsys.readouterr().out
 
     def test_main_invalid_regex(self, capsys, monkeypatch):
         monkeypatch.setattr("sys.argv", ["search_backups", "[invalid"])
 
         result = main()
         assert result == 1
+
+    def test_main_empty_pattern(self, tmp_path, capsys, monkeypatch):
+        backups = [_make_backup(tmp_path, {"config/test.yaml": "a: 1\n"})]
+        with pytest.raises(SystemExit) as exc:
+            _run_main(monkeypatch, backups, "")
+        assert exc.value.code == 2
+        assert capsys.readouterr().out == ""
 
     def test_main_unsafe_regex(self, capsys, monkeypatch):
         monkeypatch.setattr("sys.argv", ["search_backups", "(a+)+b"])
@@ -274,6 +315,20 @@ class TestUnreadableBackups:
         _, err = capsys.readouterr()
         assert "unreadable" in err
 
+    def test_main_reports_damaged_archive_next_to_good_one(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        bad = make_damaged_tar(tmp_path, "cut")
+        backups = [
+            _make_backup(tmp_path, {"config/test.yaml": "other text\n"}),
+            make_backup_record(bad, bad.name, datetime(2026, 2, 2)),
+        ]
+        assert _run_main(monkeypatch, backups, "other text") == 1
+        out, err = capsys.readouterr()
+        assert "other text" in out
+        assert "????  bad.tar.gz" in out
+        assert "(1 unreadable)" in err
+
 
 class TestMatchResultShape:
     """Internal context bookkeeping does not leak into match results."""
@@ -309,28 +364,30 @@ class TestSearchTypeContracts:
 class TestTarExtractionSafety:
     """Tar extraction does not escape its temporary directory or follow links."""
 
-    def test_malicious_tar_member_name_does_not_escape(self, tmp_path):
+    def test_malicious_tar_member_name_does_not_escape(self, tmp_path, monkeypatch):
         """Traversal member names must not write outside the temporary directory."""
         tar_path = make_tar(
             tmp_path,
-            {"../../../etc/passwd": "root:x:0:0\n"},
+            {"../../../etc/passwd.yaml": "root:x:0:0\n"},
             name="evil.tar.gz",
         )
-        before_files = set(tmp_path.rglob("*"))
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("archive member was written to disk")
+
+        monkeypatch.setattr(tarfile.TarFile, "extract", refuse)
+        monkeypatch.setattr(tarfile.TarFile, "extractall", refuse)
         backup = make_backup_record(tar_path, tar_path.name, datetime(2026, 2, 1))
-        search_backup(backup, re.compile("root"))
-        after_files = set(tmp_path.rglob("*"))
-        # No new files should appear outside the expected ones
-        new_files = after_files - before_files
-        # Only the tarfile glob itself may appear
-        assert not any("passwd" in str(p) for p in new_files)
+        matches, unreadable = search_backup(backup, re.compile("root"))
+        assert unreadable is False
+        assert len(matches) == 1
 
     def test_symlink_member_not_followed(self, tmp_path):
         """Symlink members are skipped rather than extracted or followed."""
         tar_path = make_tar(
             tmp_path,
             {"config/real.yaml": "actual_content\n"},
-            symlinks={"bad_link.yaml": "/etc/passwd"},
+            symlinks={"bad_link.yaml": "config/real.yaml"},
         )
         backup = make_backup_record(tar_path, tar_path.name, datetime(2026, 2, 1))
         matches, unreadable = search_backup(backup, re.compile("actual_content"))
@@ -440,8 +497,9 @@ class TestSearchBackupsCLIOptions:
         with patch(
             "tools.search_backups.search_backup", return_value=([], False)
         ) as mock_search:
-            _run_main(monkeypatch, [b1, b2, b3], "--limit", "2", "dummy_pattern")
-            assert mock_search.call_count == 2
+            _run_main(monkeypatch, [b3, b2, b1], "--limit", "2", "dummy_pattern")
+            searched = {c.args[0]["filename"] for c in mock_search.call_args_list}
+            assert searched == {tar1.name, tar2.name}
 
     def test_main_empty_after_filter_returns_zero(self, tmp_path, capsys, monkeypatch):
         from datetime import timedelta
@@ -477,6 +535,42 @@ class TestSearchBackupsCLIOptions:
         assert unreadable is True
         assert matches == []
 
+    def test_changelog_with_invalid_utf8(self, tmp_path, capsys, monkeypatch):
+        from tools.search_backups import search_changelog
+
+        backups = []
+        for day, text in ((16, b"+  Caf\xe9\n"), (17, b"+  mode: restart\n")):
+            tar_path = tmp_path / f"ha_config_202608{day}_120000.tar.gz"
+            tar_path.write_bytes(b"dummy")
+            tar_path.with_name(f"ha_config_202608{day}_120000.changelog").write_bytes(
+                text
+            )
+            backups.append(
+                make_backup_record(tar_path, tar_path.name, datetime(2026, 8, day))
+            )
+
+        assert search_changelog(backups[0], re.compile("restart")) == ([], True)
+        assert _run_main(monkeypatch, backups, "--changelogs", "restart") == 1
+        assert "mode: restart" in capsys.readouterr().out
+
+    def test_missing_changelogs_are_reported(self, tmp_path, capsys, monkeypatch):
+        backups = []
+        for day in (16, 17):
+            tar_path = tmp_path / f"ha_config_202608{day}_120000.tar.gz"
+            tar_path.write_bytes(b"dummy")
+            backups.append(
+                make_backup_record(tar_path, tar_path.name, datetime(2026, 8, day))
+            )
+        (tmp_path / "ha_config_20260816_120000.changelog").write_text("text\n")
+
+        assert _run_main(monkeypatch, backups, "--changelogs", "needle") == 0
+        warning = "1 of 2 backups have no changelog and were not searched"
+        assert warning in capsys.readouterr().err
+
+        (tmp_path / "ha_config_20260817_120000.changelog").write_text("text\n")
+        assert _run_main(monkeypatch, backups, "--changelogs", "needle") == 0
+        assert "have no changelog" not in capsys.readouterr().err
+
     def test_main_changelogs_with_files_only(self, tmp_path, capsys, monkeypatch):
         tar_path = tmp_path / "ha_config_20260816_120000.tar.gz"
         tar_path.write_bytes(b"dummy")
@@ -499,3 +593,78 @@ class TestSearchBackupsCLIOptions:
         captured = capsys.readouterr()
         assert "MATCH  ha_config_20260816_120000.tar.gz" in captured.out
         assert "+  test_match_pattern" not in captured.out
+
+
+def test_ctrl_c_ends_a_slow_match(tmp_path):
+    make_tar(
+        tmp_path,
+        {"config/a.yaml": f"entity_id: sensor.{'home_basement_motion_' * 5}\n"},
+        name="ha_config_20261220_120000.tar.gz",
+    )
+    copy_tools(tmp_path)
+    process = subprocess.Popen(
+        [sys.executable, "tools/search_backups.py", r"([a-z_]+\.?){2,}!"],
+        cwd=tmp_path,
+        env={**os.environ, "BACKUP_DIR": str(tmp_path), "PYTHONPATH": str(tmp_path)},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        time.sleep(1)
+        assert process.poll() is None
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=2) == -signal.SIGINT
+    finally:
+        process.kill()
+        process.wait()
+
+
+# One line stays in the buffer until the end of the program, 5000 do not fit in it.
+@pytest.mark.parametrize("lines", [1, 5000])
+def test_reader_that_stops_early_gets_no_error(tmp_path, lines):
+    """Run the real program, because the pipe belongs to the process."""
+    make_tar(
+        tmp_path,
+        {"automations.yaml": "- alias: a long enough synthetic alias\n" * lines},
+        name="ha_config_20260201_000000.tar.gz",
+    )
+    process = subprocess.Popen(
+        [sys.executable, str(copy_tools(tmp_path) / "search_backups.py"), "alias"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(tmp_path), "BACKUP_DIR": str(tmp_path)},
+    )
+    process.stdout.close()
+    err = process.stderr.read()
+    process.stderr.close()
+    assert process.wait(timeout=60) == 1
+    assert err.startswith(b"Searching 1 backups")
+    assert b"BrokenPipeError" not in err
+
+
+def test_script_reads_dotenv_and_writes_utf8(tmp_path):
+    tools = copy_tools(tmp_path)
+    (tmp_path / ".env").write_text("BACKUP_DIR=snapshots\n")
+    (tmp_path / "snapshots").mkdir()
+    make_tar(
+        tmp_path / "snapshots",
+        {"config/a.yaml": "unit: \u03bcg/m\u00b3\n"},
+        name="ha_config_20260201_120000.tar.gz",
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(tmp_path),
+        "HA_URL": "http://127.0.0.1:9",
+        "HA_TOKEN": "dummy",
+        "PYTHONIOENCODING": "cp1252",
+    }
+    env.pop("BACKUP_DIR", None)
+    result = subprocess.run(
+        [sys.executable, str(tools / "search_backups.py"), "unit"],
+        capture_output=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "unit: \u03bcg/m\u00b3" in result.stdout.decode("utf-8")

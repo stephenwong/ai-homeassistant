@@ -1,19 +1,39 @@
-#!/usr/bin/env python3
 """YAML syntax validator for Home Assistant configuration files."""
 
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from tools.validators.base import ValidatorBase
+from tools.validators.base import ValidatorBase, is_include_tag
 
 _DEPRECATED_CONFIGURATION_KEYS = ("discovery", "introduction")
+
+# Files that no include tag names. Only their syntax is checked.
+_SYNTAX_ONLY_PATTERNS = ("blueprints/**/*.yaml", "zigbee2mqtt/configuration.yaml")
 
 
 class YAMLValidator(ValidatorBase):
     """Validates YAML syntax and basic structure for Home Assistant files."""
 
     validator_name = "YAML syntax"
+
+    def __init__(
+        self, config_dir: str = "config", quiet: bool = False, summary: bool = False
+    ):
+        """Initialize the validator and its store of loaded files."""
+        super().__init__(config_dir, quiet=quiet, summary=summary)
+        self._payloads: dict[Path, Any] = {}
+
+    def file_deps(self) -> list[str]:
+        return [*super().file_deps(), *_SYNTAX_ONLY_PATTERNS]
+
+    def _follow_item(self, value: Any, source: str) -> Any:
+        """Return *value*, or what its include tag loads (None if unreadable)."""
+        if not is_include_tag(value):
+            return value
+        for path in self.include_targets(value, Path(source)):
+            return self._payloads.get(path)
+        return None
 
     def validate_yaml_syntax(self, file_path: Path) -> bool:
         """Validate YAML syntax of a single file."""
@@ -32,8 +52,10 @@ class YAMLValidator(ValidatorBase):
         # Check for common configuration issues
         if "homeassistant" not in data:
             self.warnings.append(f"{file_path}: Missing 'homeassistant' section")
-        elif data.get("homeassistant") is not None and not isinstance(
-            data.get("homeassistant"), dict
+        elif (
+            data.get("homeassistant") is not None
+            and not isinstance(data.get("homeassistant"), dict)
+            and not is_include_tag(data.get("homeassistant"))
         ):
             self.warnings.append(
                 f"{file_path}: 'homeassistant' section should be a dictionary"
@@ -57,7 +79,10 @@ class YAMLValidator(ValidatorBase):
             True if all automations are structurally valid.
         """
         all_valid = True
-        for i, automation in enumerate(automations):
+        for i, item in enumerate(automations):
+            automation = self._follow_item(item, source)
+            if automation is None and item is not None:
+                continue  # a missing or broken included file is reported elsewhere
             if not isinstance(automation, dict):
                 self.errors.append(f"{source}: Automation {i} must be a dictionary")
                 all_valid = False
@@ -71,10 +96,21 @@ class YAMLValidator(ValidatorBase):
             elif "use_blueprint" not in automation:
                 for singular, plural in (
                     ("trigger", "triggers"),
+                    ("condition", "conditions"),
+                    ("action", "actions"),
+                ):
+                    if singular in automation and plural in automation:
+                        self.errors.append(
+                            f"{source}: Automation {i} has both '{singular}' "
+                            f"and '{plural}'; use only '{plural}'"
+                        )
+                        all_valid = False
+                for singular, plural in (
+                    ("trigger", "triggers"),
                     ("action", "actions"),
                 ):
                     key = singular if singular in automation else plural
-                    if key not in automation or automation[key] is None:
+                    if key not in automation:
                         self.errors.append(
                             f"{source}: Automation {i} missing '{singular}' "
                             f"or '{plural}'"
@@ -99,7 +135,10 @@ class YAMLValidator(ValidatorBase):
             True if all scripts are structurally valid.
         """
         all_valid = True
-        for script_name, script_config in scripts.items():
+        for script_name, body in scripts.items():
+            script_config = self._follow_item(body, source)
+            if script_config is None and body is not None:
+                continue  # a missing or broken included file is reported elsewhere
             if not isinstance(script_config, dict):
                 self.errors.append(
                     f"{source}: Script '{script_name}' must be a dictionary"
@@ -112,8 +151,8 @@ class YAMLValidator(ValidatorBase):
             )
             if not blueprint_valid:
                 all_valid = False
-            elif "use_blueprint" not in script_config and (
-                "sequence" not in script_config or script_config["sequence"] is None
+            elif (
+                "use_blueprint" not in script_config and "sequence" not in script_config
             ):
                 self.errors.append(
                     f"{source}: Script '{script_name}' missing required "
@@ -127,7 +166,9 @@ class YAMLValidator(ValidatorBase):
         """Validate an optional ``use_blueprint`` mapping without extra checks."""
         if "use_blueprint" not in config:
             return True
-        if isinstance(config["use_blueprint"], dict):
+        if isinstance(config["use_blueprint"], dict) or is_include_tag(
+            config["use_blueprint"]
+        ):
             return True
         self.errors.append(f"{item_label} 'use_blueprint' must be a dictionary")
         return False
@@ -145,8 +186,8 @@ class YAMLValidator(ValidatorBase):
         if file_path.name != target_name:
             return True
 
-        if data is None:
-            return True  # Empty file is valid
+        if data is None or is_include_tag(data):
+            return True  # Empty file or an include tag is valid
 
         if not isinstance(data, expected_type):
             self.errors.append(f"{file_path}: {type_label}")
@@ -185,7 +226,10 @@ class YAMLValidator(ValidatorBase):
 
         all_valid = True
         err_before = len(self.errors)
-        for file_path, data in self._iter_yaml_payloads(yaml_files):
+        self._payloads = dict(self._iter_yaml_payloads(yaml_files))
+        for file_path, data in self._payloads.items():
+            if file_path.parent != self.config_dir:
+                continue  # The structure rules go by the names of top-level files
             configuration_valid = self.validate_configuration_structure(file_path, data)
             automations_valid = self.validate_automations_structure(file_path, data)
             scripts_valid = self.validate_scripts_structure(file_path, data)
@@ -195,6 +239,9 @@ class YAMLValidator(ValidatorBase):
                 and automations_valid
                 and scripts_valid
             )
+        for pattern in _SYNTAX_ONLY_PATTERNS:
+            for file_path in sorted(self.config_dir.glob(pattern)):
+                self.load_yaml_checked(file_path)
         all_valid = all_valid and len(self.errors) == err_before
         return all_valid
 

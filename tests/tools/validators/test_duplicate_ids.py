@@ -1,8 +1,5 @@
 """Unit tests for duplicate_id_validator.py — duplicate automation ID detection."""
 
-import builtins
-from unittest.mock import patch
-
 import pytest
 
 from tests.helpers import assert_diagnostic, assert_no_diagnostic, write_yaml
@@ -14,14 +11,39 @@ def validator(config_dir):
     return DuplicateIDValidator(str(config_dir))
 
 
+def _automation(aid, alias="A"):
+    return f"- id: '{aid}'\n  alias: {alias}\n  triggers: []\n  actions: []\n"
+
+
+def _write_split_config(config_dir, files):
+    """Write a configuration with packages, two automation blocks and *files*."""
+    files = {
+        "configuration.yaml": (
+            "homeassistant:\n"
+            "  packages: !include_dir_named packages\n"
+            "automation ui: !include automations.yaml\n"
+            "automation manual: !include_dir_merge_list manual/\n"
+        ),
+        "automations.yaml": _automation("same"),
+        **files,
+    }
+    for name, text in files.items():
+        path = config_dir / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
+
+
 class TestFileDeps:
-    def test_file_deps_automations_and_scripts(self):
-        """DuplicateIDValidator reads automations.yaml and scripts.yaml (M10b)."""
-        v = DuplicateIDValidator()
+    def test_file_deps_automations_and_scripts(self, config_dir):
+        """DuplicateIDValidator reads the configuration and scripts.yaml (M10b)."""
+        v = DuplicateIDValidator(str(config_dir))
         deps = v.file_deps()
-        assert "automations.yaml" in deps
-        assert "scripts.yaml" in deps
-        assert len(deps) == 2
+        assert deps == ["automations.yaml", "scripts.yaml", "configuration.yaml"]
+
+    def test_file_deps_contain_included_files(self, config_dir):
+        _write_split_config(config_dir, {"packages/hall.yaml": "{}\n"})
+        deps = DuplicateIDValidator(str(config_dir)).file_deps()
+        assert "packages/hall.yaml" in deps
 
 
 class TestM10bScriptsDuplicateKeys:
@@ -40,7 +62,7 @@ class TestM10bScriptsDuplicateKeys:
         v = DuplicateIDValidator(str(config_dir))
         is_valid = v.validate_all()
         assert is_valid is False
-        assert_diagnostic(v, "errors", "good_script")
+        assert_diagnostic(v, "errors", "scripts.yaml:4: duplicate key: 'good_script'")
 
     def test_scripts_without_duplicates_pass(self, config_dir):
         (config_dir / "scripts.yaml").write_text(
@@ -75,7 +97,7 @@ class TestM10bScriptsDuplicateKeys:
 
         assert v.validate_all() is False
         assert_diagnostic(v, "errors", "could not determine a constructor")
-        assert_no_diagnostic(v, "errors", "duplicate top-level key: None")
+        assert_no_diagnostic(v, "errors", "duplicate key")
 
     def test_yaml_merge_keys_are_supported(self, config_dir):
         (config_dir / "scripts.yaml").write_text(
@@ -101,6 +123,87 @@ class TestM10bScriptsDuplicateKeys:
         validator = DuplicateIDValidator(str(config_dir))
         assert validator.validate_all() is False
         assert_diagnostic(validator, "errors", "failed to parse")
+
+    def test_impossible_date_names_the_file(self, config_dir, validator):
+        (config_dir / "scripts.yaml").write_text(
+            "s:\n  sequence: []\n  variables:\n    until: 2026-06-31\n"
+        )
+        assert validator.validate_all() is False
+        assert_diagnostic(validator, "errors", "scripts.yaml: failed to parse: day 31")
+
+    @pytest.mark.parametrize(
+        ("extra", "expected"), [("", True), ("      transition: 3\n", False)]
+    )
+    def test_chain_of_merge_keys(self, config_dir, validator, extra, expected):
+        """An override of a merged key is legal, a key written twice is not."""
+        (config_dir / "scripts.yaml").write_text(
+            "evening:\n"
+            "  sequence:\n"
+            "  - action: light.turn_on\n"
+            "    data: &dim\n"
+            "      brightness_pct: 40\n"
+            "      transition: 2\n"
+            f"{extra}"
+            "  - action: light.turn_on\n"
+            "    data: &bright\n"
+            "      <<: *dim\n"
+            "      brightness_pct: 90\n"
+            "night:\n"
+            "  variables:\n"
+            "    <<: *bright\n"
+            "  sequence: []\n"
+        )
+        assert validator.validate_all() is expected
+        if not expected:
+            assert_diagnostic(validator, "errors", ":7: duplicate key: 'transition'")
+
+
+class TestRepeatedKeysInAutomations:
+    def test_two_automations_in_one_mapping_fail(self, config_dir, validator):
+        second = _automation("b").replace("- ", "  ", 1)
+        (config_dir / "automations.yaml").write_text(_automation("a") + second)
+        assert validator.validate_all() is False
+        assert_diagnostic(
+            validator, "errors", "automations.yaml:5: duplicate key: 'id'"
+        )
+
+    def test_two_action_blocks_fail(self, config_dir, validator):
+        (config_dir / "automations.yaml").write_text(
+            _automation("a") + "  actions: [{delay: 1}]\n"
+        )
+        assert validator.validate_all() is False
+        assert_diagnostic(validator, "errors", "duplicate key: 'actions'")
+
+    def test_nested_anchor_with_override_passes(self, config_dir, validator):
+        (config_dir / "automations.yaml").write_text(
+            "- id: 'a'\n"
+            "  alias: One\n"
+            "  triggers: []\n"
+            "  actions:\n"
+            "  - choose:\n"
+            "    - sequence:\n"
+            "      - action: light.turn_on\n"
+            "        data: &b\n"
+            "          <<: {brightness: 1, transition: 2}\n"
+            "          brightness: 5\n"
+            "  - action: light.turn_on\n"
+            "    data:\n"
+            "      <<: *b\n"
+        )
+        assert validator.validate_all() is True
+        assert_no_diagnostic(validator, "errors")
+
+    def test_plain_equals_sign_as_key(self, config_dir, validator):
+        """Home Assistant reads an unquoted ``=`` key as text."""
+        automations = config_dir / "automations.yaml"
+        automations.write_text(_automation("a") + "  variables:\n    =: 5\n")
+        assert validator.validate_all() is True
+        assert_no_diagnostic(validator, "errors")
+
+        automations.write_text(automations.read_text() + "    '=': 6\n")
+        repeated = DuplicateIDValidator(str(config_dir))
+        assert repeated.validate_all() is False
+        assert_diagnostic(repeated, "errors", "duplicate key: '='")
 
 
 class TestDuplicateIDValidator:
@@ -227,35 +330,110 @@ class TestDuplicateIDValidator:
         assert validator.validate_all() is False
         assert_diagnostic(validator, "errors", "123")
 
-
-class TestConfigurationYamlOpenedOnce:
-    def test_configuration_yaml_not_accessed_unnecessarily(self, config_dir):
-        """Validator should not parse configuration.yaml at all — it only reads
-        automations.yaml. This is an efficiency regression test."""
-        yaml_content = (
-            "- id: a\n  alias: A\n  trigger:\n"
-            "    platform: state\n  action:\n    service: test\n"
+    @pytest.mark.parametrize(
+        ("aid", "expected"), [("1712345678901", False), ("'1712345678901'", True)]
+    )
+    def test_id_without_quotes_fails(self, config_dir, validator, aid, expected):
+        (config_dir / "automations.yaml").write_text(
+            f"- id: {aid}\n  alias: A\n  triggers: []\n  actions: []\n"
         )
-        (config_dir / "automations.yaml").write_text(yaml_content)
-        (config_dir / "configuration.yaml").write_text("homeassistant:\n  name: Test\n")
+        assert validator.validate_all() is expected
+        if not expected:
+            assert_diagnostic(
+                validator, "errors", "id 1712345678901 must be a quoted string"
+            )
 
-        open_count = 0
-        real_open = builtins.open
+    @pytest.mark.parametrize(
+        "text",
+        ["- !include automations/a.yaml\n", "!include_dir_merge_list automations\n"],
+    )
+    def test_included_automation_passes(self, config_dir, validator, text):
+        (config_dir / "automations.yaml").write_text(text)
+        assert validator.validate_all() is True
+        assert_no_diagnostic(validator, "errors")
 
-        def tracking_open(file, *args, **kwargs):
-            nonlocal open_count
-            if "configuration.yaml" in str(file):
-                open_count += 1
-            return real_open(file, *args, **kwargs)
 
-        with patch("builtins.open", side_effect=tracking_open):
-            v = DuplicateIDValidator(str(config_dir))
-            v.validate_all()
+class TestIdsAcrossFiles:
+    @pytest.mark.parametrize(
+        ("files", "names"),
+        [
+            (
+                {"packages/hall.yaml": "automation:\n" + _automation("same")},
+                "automations.yaml, packages/hall.yaml",
+            ),
+            (
+                {
+                    "packages/hall.yaml": "automation:\n"
+                    + _automation("same").replace("- ", "  ", 1)
+                },
+                "automations.yaml, packages/hall.yaml",
+            ),
+            (
+                {"manual/hall.yaml": _automation("same")},
+                "automations.yaml, manual/hall.yaml",
+            ),
+            (
+                {
+                    "manual/a.yaml": _automation("copy"),
+                    "manual/b.yaml": _automation("copy"),
+                },
+                "manual/a.yaml, manual/b.yaml",
+            ),
+            (
+                {
+                    "configuration.yaml": (
+                        "homeassistant: !include core.yaml\n"
+                        "automation: !include automations.yaml\n"
+                    ),
+                    "core.yaml": "packages: !include_dir_merge_named packages\n",
+                    "packages/all.yaml": "hall: !include ../hall.yaml\n",
+                    "hall.yaml": "automation:\n" + _automation("same"),
+                },
+                "automations.yaml, hall.yaml",
+            ),
+            (
+                {
+                    "configuration.yaml": (
+                        "automation ui: !include automations.yaml\n"
+                        "automation manual:\n- !include hall.yaml\n"
+                    ),
+                    "hall.yaml": _automation("same").replace("- ", "  ", 1),
+                },
+                "automations.yaml, hall.yaml",
+            ),
+        ],
+    )
+    def test_same_id_in_two_files_fails(self, config_dir, validator, files, names):
+        _write_split_config(config_dir, files)
+        assert validator.validate_all() is False
+        assert len(validator.errors) == 1
+        assert names in validator.errors[0]
 
-        assert open_count == 0, (
-            f"configuration.yaml was opened {open_count} time(s); "
-            "DuplicateIDValidator must not open it."
+    @pytest.mark.parametrize(
+        ("automations", "message"),
+        [(_automation("same") * 2, "at positions [0, 1]"), ("a: [\n", "syntax error")],
+    )
+    def test_fault_in_one_file_is_reported_once(
+        self, config_dir, validator, automations, message
+    ):
+        _write_split_config(config_dir, {"automations.yaml": automations})
+        assert validator.validate_all() is False
+        assert len(validator.errors) == 1
+        assert message in validator.errors[0]
+
+    def test_different_ids_pass(self, config_dir, validator):
+        without_id = "- alias: A\n  triggers: []\n  actions: []\n"
+        _write_split_config(
+            config_dir,
+            {
+                "packages/hall.yaml": "automation:\n" + _automation("package"),
+                "packages/attic.yaml": "automation:\n" + without_id * 2,
+                "manual/a.yaml": _automation("one"),
+                "manual/b.yaml": _automation("two"),
+            },
         )
+        assert validator.validate_all() is True
+        assert_no_diagnostic(validator, "errors")
 
 
 class TestMainFunction:

@@ -270,13 +270,10 @@ class TestMaxCharsPrettyAsymmetry:
     def test_max_chars_measures_compact_not_pretty(self):
 
         data = [{"k": i} for i in range(5)]
-        out = apply_output_shape(data, max_chars=200)
-        compact = len(json.dumps(out, separators=(",", ":"), ensure_ascii=False))
-        pretty = len(json.dumps(out, indent=2, ensure_ascii=False))
-        assert compact <= 200
-        assert pretty >= compact, (
-            "pretty output must be >= compact size (asymmetry documented in M25)"
-        )
+        compact = len(json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+        pretty = len(json.dumps(data, indent=2, ensure_ascii=False))
+        assert compact <= 60 < pretty
+        assert apply_output_shape(data, max_chars=60) == data
 
 
 class TestOrdering:

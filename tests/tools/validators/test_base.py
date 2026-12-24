@@ -51,11 +51,12 @@ class TestRunCli:
         (tmp_path / "config" / "configuration.yaml").write_text("homeassistant:\n")
         assert _DummyValidator.run_cli("dummy description") == 0
 
-    def test_description_propagated_to_argparse(self, monkeypatch):
+    def test_description_propagated_to_argparse(self, monkeypatch, capsys):
         monkeypatch.setattr("sys.argv", ["dummy", "--help"])
         with pytest.raises(SystemExit) as exc:
             _DummyValidator.run_cli("UNIQUE_DESCRIPTION_TOKEN")
         assert exc.value.code == 0
+        assert "UNIQUE_DESCRIPTION_TOKEN" in capsys.readouterr().out
 
     def test_add_args_callback_invoked(self, dummy_config, monkeypatch):
         def add_extra(parser):
@@ -116,6 +117,51 @@ class TestRunCli:
             tmp_path / "a.yml",
             tmp_path / "z.yaml",
             tmp_path / "z.yml",
+        ]
+
+    def test_get_yaml_files_follows_include_tags(self, tmp_path):
+        """Files behind an include tag are returned, others are not."""
+        config = tmp_path / "config"
+        files = {
+            "configuration.yaml": (
+                "homeassistant:\n"
+                "  packages: !include_dir_named packages\n"
+                "automation: !include_dir_merge_list automations/\n"
+                "script: !include_dir_merge_named scripts\n"
+                "sensor: !include_dir_list sensors\n"
+                "scene: !include scenes/all.yaml\n"
+                "group: !include ../outside.yaml\n"
+                "light: !include missing.yaml\n"
+            ),
+            "automations/hall/night.yaml": "[]\n",
+            "packages/house/guests.yaml": "group: !include ../../parts/group.yaml\n",
+            "parts/group.yaml": "{}\n",
+            "scripts/one.yaml": "{}\n",
+            "sensors/one.yaml": "{}\n",
+            "scenes/all.yaml": "[]\n",
+        }
+        ignored = {
+            "../outside.yaml": "{}\n",
+            "packages/.off.yaml": "{}\n",
+            "packages/.disabled/off.yaml": "{}\n",
+            "packages/secrets.yaml": "{}\n",
+            "unused/one.yaml": "{}\n",
+        }
+        for name, text in {**files, **ignored}.items():
+            path = config / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+        assert _DummyValidator(str(config)).get_yaml_files() == sorted(
+            config / name for name in files
+        )
+
+    @pytest.mark.parametrize("text", ["a: &a\n  b: [*a]\n", "until: 2026-06-31\n"])
+    def test_get_yaml_files_ends_on_unusual_yaml(self, tmp_path, text):
+        """An anchor can contain itself, and a date can be impossible."""
+        (tmp_path / "configuration.yaml").write_text(text)
+        assert _DummyValidator(str(tmp_path)).get_yaml_files() == [
+            tmp_path / "configuration.yaml"
         ]
 
 

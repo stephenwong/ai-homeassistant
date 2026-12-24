@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Official Home Assistant configuration validator using the actual HA package.
 
 This leverages Home Assistant's own validation tools for the most
@@ -6,10 +5,13 @@ accurate results.
 """
 
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-from tools.common import get_env_int
+from tools.common import get_env_int, hide_quoted_yaml
 from tools.validators.base import ValidatorBase
 
 _BENIGN_PACKAGE_INSTALL_MARKERS = (
@@ -33,6 +35,10 @@ _IGNORABLE_STDOUT_SUBSTRINGS = (
 _IGNORABLE_STDOUT_SUBSTRINGS_LOWER = tuple(
     s.lower() for s in _IGNORABLE_STDOUT_SUBSTRINGS
 )
+_TURBOJPEG_MESSAGES = (
+    "error loading libturbojpeg",
+    "unable to locate turbojpeg library",
+)
 _STDERR_ERROR_INDICATORS = ("error", "fail", "fatal", "exception", "traceback")
 _STDERR_BENIGN_ANY = ("debug", "info:", "starting")
 _STDERR_BENIGN_PHRASES = (
@@ -50,6 +56,37 @@ _STDERR_WARNING_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(\.\d+)?\s+)?\W*warning\b",
     re.IGNORECASE,
 )
+_LOG_RECORD_RE = re.compile(r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL):")
+# An error logged by Home Assistant itself, not by its package installer.
+_HA_ERROR_RE = re.compile(r"^ERROR:(?!homeassistant\.util\.package:)\S")
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_REPORT_HEADINGS = ("Failed config", "Incorrect config", "Successful config (partial)")
+_GENERAL_SECTIONS = ("General Errors:", "General Warnings:")
+_REPORT_MESSAGE_RE = re.compile(
+    r" {4}- (?:Invalid config for |Setup of package |Unexpected error calling )"
+)
+
+# HA exits 0 even when it disables an automation or script, or drops the YAML of
+# an integration. These lines are about the user's files, not about packages...
+_REJECTED_CONFIG_RE = re.compile(
+    r"ERROR:homeassistant\.components\.(?:automation|script):"
+    r"|\bInvalid config for '|\bSetup of package '"
+)
+# ...unless the reason is something that can exist on the server and is only
+# missing locally: an integration, a template filter it adds, or a path.
+_MISSING_LOCALLY_RE = re.compile(
+    r": (?:Integration (?:'|\S+ caused error:)|Requirements for "
+    r"|Invalid (?:trigger|condition) [\"']|No (?:filter|test) named '"
+    r"|not a (?:file|directory) |(?:file|directory) not readable )"
+)
+
+
+def _is_rejected_config(line: str) -> bool:
+    """Return whether HA says that it will not load part of the user's YAML."""
+    return bool(
+        _REJECTED_CONFIG_RE.search(line) and not _MISSING_LOCALLY_RE.search(line)
+    )
 
 
 def _is_explicit_error(line: str) -> bool:
@@ -94,42 +131,50 @@ class HAOfficialValidator(ValidatorBase):
     def run_ha_check_config(self) -> bool:
         """Run Home Assistant's official check_config script."""
         try:
-            # Use the hass command to check configuration
-            cmd = [
-                sys.executable,
-                "-m",
-                "homeassistant",
-                "--config",
-                str(self.config_dir),
-                "--script",
-                "check_config",
-            ]
+            # check_config migrates and rewrites .storage, so give it a copy.
+            with tempfile.TemporaryDirectory(prefix="ha-check-") as tmp:
+                for entry in self.config_dir.resolve().iterdir():
+                    if entry.name == ".storage":
+                        shutil.copytree(entry, Path(tmp, entry.name))
+                    else:
+                        Path(tmp, entry.name).symlink_to(entry)
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "homeassistant",
+                        "--config",
+                        tmp,
+                        "--script",
+                        "check_config",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=self.validation_timeout,
+                    check=False,
+                )
 
-            # Run the command
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=self.validation_timeout,
-                check=False,
+            # Parse the output, naming the real folder instead of the copy
+            real = str(self.config_dir)
+            self.parse_check_config_output(
+                result.stdout.replace(tmp, real), result.stderr.replace(tmp, real)
             )
 
-            # Parse the output
-            self.parse_check_config_output(result.stdout, result.stderr)
-
-            # Return success if exit code is 0. HA's "Successful config (partial)"
-            # exits 0; on exit 0 demote any parsed errors to warnings so they stay
+            # HA's "Successful config (partial)" exits 0. Fail on YAML that HA
+            # refuses; demote any other parsed error to a warning so it stays
             # visible without failing CI (per AGENTS.md "exit 0 partial = pass").
             passed = result.returncode == 0
-            if not passed and not self.errors:
+            if passed:
+                rejected = [e for e in self.errors if _is_rejected_config(e)]
+                self.warnings[:0] = [e for e in self.errors if e not in rejected]
+                self.errors[:] = rejected
+            elif not self.errors:
                 self.errors.append(
-                    "Home Assistant configuration check failed without diagnostics"
+                    "Home Assistant configuration check failed without diagnostics "
+                    f"(exit code {result.returncode})"
                 )
-            if passed and self.errors:
-                self.warnings.extend(self.errors)
-                self.errors.clear()
-            return passed
+            return passed and not self.errors
 
         except subprocess.TimeoutExpired:
             self.errors.append(
@@ -154,8 +199,9 @@ class HAOfficialValidator(ValidatorBase):
     def is_ignorable_message(self, line: str) -> bool:
         """Check if a message can be safely ignored (non-critical warnings).
 
-        RuntimeError/^^^ suppression is handled contextually in
-        parse_check_config_output (M12) — not here.
+        ``^^^`` and ``File ... .py`` lines are handled contextually in
+        parse_check_config_output (M12), not here. A line that starts with
+        RuntimeError is always reported as an error.
         """
         line_lower = line.lower()
         return any(s in line_lower for s in _IGNORABLE_STDOUT_SUBSTRINGS_LOWER)
@@ -185,21 +231,53 @@ class HAOfficialValidator(ValidatorBase):
         """Classify each stdout line into self.info / self.errors / self.warnings.
 
         Skips ignorable lines and (when *benign_ctx*) benign-traceback lines.
+        HA prints its log first and its report last; the report has its own parser.
         """
         if not stdout:
             return
-        for raw_line in stdout.split("\n"):
-            line = raw_line.strip()
-            if not line:
+        lines = _ANSI_RE.sub("", stdout).split("\n")
+        start = next((i for i, ln in enumerate(lines) if ln in _REPORT_HEADINGS), None)
+        in_package_record = False
+        for raw_line in lines[:start]:
+            line = hide_quoted_yaml(raw_line.strip())
+            if not line or any(m in line.lower() for m in _TURBOJPEG_MESSAGES):
                 continue
+            noise = _is_benign_package_line(line) and not _HA_ERROR_RE.match(line)
+            if noise or _LOG_RECORD_RE.match(line):
+                in_package_record = noise
             if benign_ctx and (
                 line == "^^^"
-                or self.is_ignorable_traceback_line(line, benign_ctx=True)
-                or _is_benign_package_line(line)
+                or self.is_ignorable_traceback_line(line, benign_ctx=in_package_record)
+                or noise
             ):
                 continue
             if _is_explicit_error(line) or not self.is_ignorable_message(line):
                 self._classify_stdout_line(line)
+        if start is not None:
+            self._parse_report(lines[start:])
+
+    def _parse_report(self, lines: list[str]) -> None:
+        """Store the messages of HA's report, never the YAML that it repeats.
+
+        Below its message HA prints every refused section, with the values of
+        !secret filled in. So keep only the lines that are known to be messages.
+        """
+        failed = general = keep = False
+        for raw_line in lines:
+            line = raw_line.strip()
+            if raw_line in _REPORT_HEADINGS:
+                failed, keep = raw_line == "Failed config", False
+            elif re.match(r"  \S.*:\s*$", raw_line):  # for example "  rest_command: "
+                general, keep = line in _GENERAL_SECTIONS, False
+            elif line:
+                # A line in column 0 continues the message or the value above it.
+                if raw_line.startswith(" "):
+                    keep = general or bool(_REPORT_MESSAGE_RE.match(raw_line))
+                if keep:
+                    line = hide_quoted_yaml(line.removeprefix("- "))
+                    refused = failed or _is_rejected_config(line)
+                    target = self.errors if refused else self.warnings
+                    target.append(f"HA Check: {line}")
 
     def _classify_stdout_line(self, line: str) -> None:
         """Route a single (non-ignorable) stdout line to the right bucket."""
@@ -208,12 +286,14 @@ class HAOfficialValidator(ValidatorBase):
             or "Configuration check successful!" in line
         ):
             self.info.append(f"HA Check: {line}")
+        elif _is_rejected_config(line):
+            self.errors.append(f"HA Check: {line}")
         elif m := _ERRORS_COUNT_RE.search(line):
             if m.group(1) == "0":
                 self.info.append(f"HA Check: {line}")
             else:
                 self.errors.append(f"HA Check: {line}")
-        elif _is_explicit_error(line):
+        elif _is_explicit_error(line) or line.startswith("Aborting script,"):
             self.errors.append(f"HA Check: {line}")
         elif _WARNING_RE.match(line):
             self.warnings.append(f"HA Check: {line}")

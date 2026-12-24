@@ -10,10 +10,13 @@ Usage:
 """
 
 import argparse
+import io
 import os
 import re
+import signal
 import sys
 import tarfile
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import IO, NotRequired, TypedDict
@@ -23,7 +26,9 @@ from tools.backup_common import (
     changelog_path_for,
     filter_backups,
     get_backups,
+    is_secrets_file,
     iter_tarball_file_members,
+    load_backup_dir,
 )
 from tools.common import get_env_int, non_negative_int, positive_int
 
@@ -105,7 +110,10 @@ def search_backup(
         for display_name, extracted in iter_tarball_file_members(backup["path"]):
             try:
                 with extracted:
-                    if yaml_only and not display_name.endswith((".yaml", ".yml")):
+                    if yaml_only and (
+                        not display_name.endswith((".yaml", ".yml"))
+                        or is_secrets_file(display_name)
+                    ):
                         continue
                     _search_file(
                         extracted,
@@ -118,9 +126,9 @@ def search_backup(
                 if yaml_only or display_name.endswith((".yaml", ".yml")):
                     unreadable = True
 
-    except (tarfile.TarError, OSError) as e:
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
         print(f"  Warning: Could not read {backup['filename']}: {e}", file=sys.stderr)
-        return [], True
+        return matches, True
 
     return matches, unreadable
 
@@ -145,9 +153,9 @@ def search_changelog(
                 context_lines,
                 matches,
             )
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         print(f"  Warning: Could not read {changelog_path.name}: {e}", file=sys.stderr)
-        return [], True
+        return matches, True
 
     return matches, False
 
@@ -279,6 +287,8 @@ def main() -> int:
         help="Number of context lines around matches (>= 0)",
     )
     args = parser.parse_args()
+    if not args.pattern:
+        parser.error("pattern must not be empty")
 
     if is_likely_unsafe_regex(args.pattern):
         print(
@@ -311,9 +321,12 @@ def main() -> int:
         return 0
 
     yaml_only = not args.all
-    target_type = (
-        "changelogs" if args.changelogs else ("all files" if args.all else "YAML files")
-    )
+    if args.changelogs:
+        target_type = "changelogs"
+    elif args.all:
+        target_type = "all files"
+    else:
+        target_type = "YAML files except secrets files"
     filter_notes: list[str] = []
     if args.days:
         filter_notes.append(f"last {args.days}d")
@@ -341,6 +354,14 @@ def main() -> int:
         max_workers=max_workers,
         changelog_mode=args.changelogs,
     )
+    if args.changelogs:
+        missing = sum(not changelog_path_for(b).is_file() for b in backups)
+        if missing:
+            print(
+                f"Warning: {missing} of {len(backups)} backups have no changelog and "
+                "were not searched; run: make changelog-all",
+                file=sys.stderr,
+            )
     _match_count, unreadable_count = _render_results(
         results, files_only=args.files_only, context_lines=args.context
     )
@@ -348,4 +369,15 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Ctrl-C must also end a slow match in a worker thread; nothing needs cleanup.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+    load_backup_dir()
+    try:
+        exit_code = main()
+        print(end="", flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        exit_code = 1
+    raise SystemExit(exit_code)

@@ -45,6 +45,10 @@ Applied automatically by `tools/prune_backups.py`:
 | 8-30 days | One per day (latest) |
 | 31+ days | One per week (latest) |
 
+When pruning deletes a snapshot, it appends that snapshot's changelog to the changelog of the next kept snapshot, so `make changelog-search` still finds older edits. The result shows the date of the kept snapshot; the appended section keeps the original date. Overwriting a changelog with `--force` removes its appended sections.
+
+If `find backups -name '*.changelog' ! -perm 600` names files, they come from before this behavior and can contain the Zigbee network key. On a Windows drive, `chmod` has no effect and this command names every changelog, so check with `grep -l coordinator_backup.json backups/*.changelog` there instead. Before pruning, ask the user to do the one-time clean-up in `README.md` ("After Updating an Older Checkout"). If files are still named afterwards, do not repeat the clean-up, because it removes appended sections. They could not be rebuilt, because an archive is missing or damaged, and pruning copies their text. Ask the user to delete each one that has no archive or that `grep -l coordinator_backup.json` also names. Run `chmod 600` on the others.
+
 ## Safety and Recovery
 
 - Local snapshots may contain `config/secrets.yaml`; treat archives as sensitive. The Makefile verifies the tarball and applies mode `600`, but this is not encryption.

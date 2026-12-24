@@ -63,6 +63,15 @@ def test_client_session_closed_after_validation(config_dir):
     client.close.assert_called_once()
 
 
+def test_broken_template_fails_in_every_place(broken_automation):
+    config_dir, name = broken_automation
+    message = "TemplateSyntaxError: unexpected '}'"
+    v, result = _run_with_client(config_dir, _mock_render(False, message))
+    assert result is False
+    assert_diagnostic(v, "errors", "Template syntax error")
+    assert v.errors[0].startswith(name)
+
+
 class TestTemplateValidation:
     def test_valid_template_passes(self, config_dir):
         validator, result = _run_template_validation(
@@ -95,7 +104,10 @@ class TestTemplateValidation:
                 },
             ],
             success=False,
-            message="syntax error: unexpected end of template",
+            message=(
+                "Error rendering template: TemplateSyntaxError: "
+                "unexpected 'end of print statement'"
+            ),
         )
         assert result is False
         assert_diagnostic(validator, "errors", "syntax error")
@@ -162,7 +174,8 @@ class TestTemplateValidation:
         assert_diagnostic(validator, "errors", "no filter named")
 
     def test_extracts_from_value_template(self, config_dir):
-        validator, result = _run_template_validation(
+        template = "{{ states('sensor.temp') | float > 20 }}"
+        write_yaml(
             config_dir,
             [
                 {
@@ -170,13 +183,18 @@ class TestTemplateValidation:
                     "alias": "T",
                     "trigger": {
                         "platform": "template",
-                        "value_template": "{{ states('sensor.temp') | float > 20 }}",
+                        "value_template": template,
                     },
                     "action": {"action": "notify.send", "data": {}},
                 },
             ],
         )
+        client = _mock_render()
+        validator, result = _run_with_client(config_dir, client)
         assert result is True
+        client.post.assert_called_once_with(
+            "/api/template", json={"template": template}
+        )
         assert_no_diagnostic(validator, "errors")
 
     def test_skips_non_template_strings(self, config_dir):
@@ -360,8 +378,7 @@ class TestOfflineDegradation:
             assert_diagnostic(v, "info", "skipped")
 
     def test_offline_unbalanced_brace_errors(self, config_dir):
-        """A string with balanced {{ }} pairs PLUS extra unmatched }} is
-        extractable (regex finds the pairs) but _balanced catches the mismatch."""
+        """An unclosed {{ after a complete template is a syntax error."""
         write_yaml(
             config_dir,
             [
@@ -372,7 +389,7 @@ class TestOfflineDegradation:
                     "actions": [
                         {
                             "action": "notify.send",
-                            "data": {"message": "{{ a }} }} {{ b }}"},
+                            "data": {"message": "{{ a }} {{ b "},
                         },
                     ],
                 },
@@ -384,12 +401,77 @@ class TestOfflineDegradation:
         ):
             v = TemplateValidator(str(config_dir))
             assert v.validate_all() is False
-            assert_diagnostic(v, "errors", "unbalanced")
+            assert_diagnostic(v, "errors", "syntax error")
+
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ('{"color": {"r": {{ 1 }}, "g": {{ 2 }}}}', True),
+            ("{% set c = {'home': {'r': 1}} %}{{ c.home.r }}", True),
+            ("{{ states('sensor.x') | unknown_to_jinja }}", True),
+            ("{% for i in [1] %}{% do [].append(i) %}{% break %}{% endfor %}", True),
+            ("{% if a %}b", False),
+            ("foo }} bar {{ baz", False),
+            ("{# open", False),
+        ],
+    )
+    def test_offline_syntax_check(self, config_dir, template, expected):
+        write_yaml(config_dir, [{"message": template}])
+        with patch(
+            "tools.validators.templates.HAClient.from_env",
+            side_effect=HARequestError("offline"),
+        ):
+            v = TemplateValidator(str(config_dir))
+            assert v.validate_all() is expected
+            assert bool(v.errors) is not expected
 
     def test_unmatched_opening_delimiter_is_checked(self, config_dir):
         found = []
         TemplateValidator._collect("{{ bad", "template", found)
         assert found == [("template", "{{ bad")]
+
+    @pytest.mark.parametrize("template", ["foo }} bar {{ baz", "{# open"])
+    def test_every_opening_marker_is_collected(self, template):
+        found = []
+        TemplateValidator._collect(template, "template", found)
+        assert found == [("template", template)]
+
+    @pytest.mark.parametrize(
+        ("key", "block"),
+        [
+            ("trigger", {"platform": "sun"}),
+            ("triggers", []),
+            ("triggers", "!include triggers.yaml"),
+            ("sequence", [{"delay": 1}]),
+            ("use_blueprint", {"path": "motion.yaml"}),
+        ],
+    )
+    def test_plain_text_of_an_entry_is_not_collected(self, key, block):
+        entry = {
+            key: block,
+            "alias": "Avoid {{ x | quote }}",
+            "description": "Accepts {{ ... }}",
+            "fields": {"a": {"description": "Such as {{ ... }}"}},
+            "variables": {"b": "{{ 1 }}"},
+        }
+        found = []
+        TemplateValidator._collect([entry], "a.yaml", found)
+        assert found == [("a.yaml[0].variables.b", "{{ 1 }}")]
+
+    @pytest.mark.parametrize("key", ["trigger", "triggers", "sequence"])
+    def test_action_data_is_not_an_entry(self, key):
+        """Home Assistant renders all action data, whatever the keys are called."""
+        data = {
+            key: "{{ trigger.id }}",
+            "alias": "{{ a | quote }}",
+            "description": "{{ b | quote }}",
+            "fields": "{{ c | quote }}",
+        }
+        entry = {"triggers": [], "actions": [{"action": "script.log", "data": data}]}
+        found = []
+        TemplateValidator._collect([entry], "a.yaml", found)
+        path = "a.yaml[0].actions[0].data"
+        assert found == [(f"{path}.{k}", v) for k, v in data.items()]
 
 
 class TestEdgeCases:
@@ -426,6 +508,7 @@ class TestEdgeCases:
         with patch("tools.validators.templates.HAClient.from_env", return_value=client):
             v = TemplateValidator(str(config_dir))
             assert v.validate_all() is True
+        client.post.assert_not_called()
 
     def test_mixed_syntax_and_runtime(self, config_dir):
         write_yaml(
@@ -474,6 +557,9 @@ class TestEdgeCases:
         with patch("tools.validators.templates.HAClient.from_env", return_value=client):
             v = TemplateValidator(str(config_dir))
             assert v.validate_all() is True
+        client.post.assert_called_once_with(
+            "/api/template", json={"template": "{% if x %}a{% else %}b{% endif %}"}
+        )
 
 
 class TestEmptyRenderErrorBody:
@@ -602,3 +688,102 @@ class TestIsJinjaTemplate:
     def test_unpaired_braces_not_template(self):
         assert is_jinja_template("}} {{") is False
         assert is_jinja_template("foo }} bar {{ baz") is False
+
+
+class TestRealHomeAssistantMessages:
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            (
+                "TemplateSyntaxError: Expected an expression, "
+                "got 'end of print statement'",
+                False,
+            ),
+            ("TemplateAssertionError: No test named 'numeric'.", False),
+            ("TemplateRuntimeError: No test named 'numeric' found.", False),
+            ("TemplateRuntimeError: No filter named 'flaot' found.", False),
+            (
+                "TypeError: forgiving_round() got an unexpected keyword "
+                "argument 'precison'",
+                False,
+            ),
+            ("UndefinedError: 'trigger' is undefined", True),
+            (
+                "ValueError: Template error: float got invalid input 'unavailable' "
+                "when rendering template 'Unexpected reading {{ x | float }}' "
+                "but no default was specified",
+                True,
+            ),
+        ],
+    )
+    def test_classification(self, config_dir, message, expected):
+        validator, result = _run_template_validation(
+            config_dir,
+            [{"message": "{{ x }}"}],
+            success=False,
+            message=f"Error rendering template: {message}",
+        )
+        assert result is expected
+        assert bool(validator.errors) is not expected
+        assert bool(validator.warnings) is expected
+
+
+class TestLiveCheckStops:
+    """A refused or failed request ends the live check, not the validation."""
+
+    TEMPLATES = ("{{ 1 }}", "{{ 2 }}", "{{ states('sensor.x') }")
+
+    @staticmethod
+    def _run(config_dir, templates, replies):
+        write_yaml(config_dir, [{"message": t} for t in templates])
+        client = MagicMock(spec=HAClient)
+        client.post.side_effect = replies
+        validator, result = _run_with_client(config_dir, client)
+        return client, validator, result
+
+    @pytest.mark.parametrize("status", [401, 403, 404, 405, 502, 503])
+    def test_refused_request(self, config_dir, status):
+        replies = [make_response("refused", status=status)] * 3
+        client, validator, result = self._run(config_dir, self.TEMPLATES, replies)
+        assert result is False
+        assert client.post.call_count == 1
+        assert_diagnostic(validator, "errors", "syntax error")
+        assert_diagnostic(validator, "warnings", f"HTTP {status}")
+
+    def test_server_error_concerns_one_template(self, config_dir):
+        """Home Assistant answers 500 for a break outside a loop."""
+        replies = [
+            make_response("500 Internal Server Error", status=500),
+            make_response({"message": "TemplateAssertionError: bad"}, status=400),
+            make_response("500 Internal Server Error", status=500),
+        ]
+        client, validator, result = self._run(config_dir, self.TEMPLATES, replies)
+        assert result is False
+        assert client.post.call_count == 3
+        assert_diagnostic(validator, "errors", "TemplateAssertionError")
+        assert_diagnostic(validator, "errors", "live check skipped")
+
+    def test_network_failure(self, config_dir):
+        replies = [HARequestError("timed out")] * 3
+        client, validator, result = self._run(config_dir, self.TEMPLATES, replies)
+        assert result is False
+        assert client.post.call_count == 1
+        assert len(validator.errors) == 1
+        assert len(validator.warnings) == 1
+
+    def test_valid_template_passes_with_warning(self, config_dir):
+        replies = [make_response("refused", status=401)]
+        _client, validator, result = self._run(config_dir, ["{{ 1 }}"], replies)
+        assert result is True
+        assert_diagnostic(validator, "warnings", "HA_TOKEN")
+
+    @pytest.mark.parametrize(
+        "second", [HARequestError("timed out"), make_response("busy", status=503)]
+    )
+    def test_earlier_error_is_kept(self, config_dir, second):
+        first = make_response({"message": "TemplateSyntaxError: bad"}, status=400)
+        replies = [first, second]
+        templates = ["{{ 1 }}", "{{ 2 }}"]
+        _client, validator, result = self._run(config_dir, templates, replies)
+        assert result is False
+        assert_diagnostic(validator, "errors", "TemplateSyntaxError")

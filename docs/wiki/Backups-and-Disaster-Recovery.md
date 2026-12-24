@@ -47,7 +47,7 @@ flowchart TD
     Q -->|"A recent diff / edit"| Diffs["🔎 make changelog-search PATTERN='...'<br/>Fast search through text changelogs"]
     Q -->|"A historical config value"| Archive["📦 make backup-search PATTERN='...'<br/>Searches inside compressed tarball contents"]
 
-    Diffs --> Result["Displays exact timestamp and line diff"]
+    Diffs --> Result["Displays the snapshot date and line diff"]
     Archive --> Result
 ```
 
@@ -58,8 +58,10 @@ flowchart TD
 make changelog-search PATTERN='climate.living_room' DAYS=7
 
 # 2. Search all backup archives for historical occurrences
-make backup-search PATTERN='light.hallway_downlights' LIMIT=5
+make backup-search PATTERN='light.hallway_downlights'
 ```
+
+After pruning, the diff of a deleted snapshot is in the changelog of the next kept snapshot. The search then shows the later date; the `Date:` line above that diff in the changelog file has the original one.
 
 ---
 

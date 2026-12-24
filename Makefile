@@ -1,15 +1,24 @@
 # Home Assistant Configuration Management Makefile
 
-# Load environment variables from .env file
+# Read .env by the rules of load_env_file in tools/common.py: a value from the shell wins,
+# then the last line for a name. "export", quotes and a comment after the value are dropped.
 ifneq (,$(wildcard ./.env))
-    include .env
-    export
+    HASH := \#
+    dotenv_line = ^[^[:print:]]*[[:space:]]*(export[[:space:]]+)?($(1))[[:space:]]*=[[:space:]]*
+    # The echo ends a last line that has no newline. Without it, tail misses an empty last value.
+    dotenv = $(shell { cat .env; echo; } | LC_ALL=C sed -nE 's/$(call dotenv_line,$(1))//p' | tail -n 1 | LC_ALL=C sed -E \
+        -e 's/^"([^"]*)"[[:space:]]*($(HASH).*)?$$/\1/;t' -e "s/^'([^']*)'[[:space:]]*($(HASH).*)?$$/\1/;t" \
+        -e 's/(^|[[:space:]]+)$(HASH).*//' -e "s/[[:space:]]*$$//;s/^[\"']*//;s/[\"']*$$//")
+    DOTENV_KEYS := $(shell LC_ALL=C sed -nE 's/$(call dotenv_line,[A-Za-z_][A-Za-z0-9_]*).*/\2/p' .env)
+    $(foreach k,$(DOTENV_KEYS),$(if $(filter undefined,$(origin $(k))),$(eval export $(k) := $$(call dotenv,$(k)))))
 endif
 
 # Configuration
 HA_HOST ?= your_homeassistant_host
 HA_REMOTE_PATH ?= /config/
 LOCAL_CONFIG_PATH ?= config/
+# Exactly one trailing slash: rsync copies the folder itself without it. An empty value means config/.
+override LOCAL_CONFIG_PATH := $(patsubst %/,%,$(or $(strip $(LOCAL_CONFIG_PATH)),config))/
 BACKUP_DIR ?= backups
 UV_RUN ?= uv run
 TOOLS_PATH ?= tools
@@ -17,6 +26,11 @@ TOOLS_PATH ?= tools
 # Frigate configuration
 FRIGATE_REMOTE_PATH ?= /addon_configs/ccab4aaf_frigate-fa-beta/
 FRIGATE_LOCAL_PATH ?= frigate/
+
+# The recipes quote every path, because it can contain a space. In quotes the shell does not
+# expand ~, so expand it here.
+$(foreach v,LOCAL_CONFIG_PATH FRIGATE_LOCAL_PATH BACKUP_DIR TOOLS_PATH,$(if $(filter ~/%,$($(v))), \
+    $(eval override $(v) := $$(patsubst ~/%,$$(HOME)/%,$$($(v))))$(eval export $(v))))
 
 # Colors for output
 GREEN = \033[0;32m
@@ -44,43 +58,57 @@ help:
 	@echo "  $(YELLOW)check-env$(NC) - Validate environment configuration (.env file)"
 	@echo "  $(YELLOW)backup-search$(NC) - Search backup archives for a pattern (usage: make backup-search PATTERN='text' [DAYS=7] [LIMIT=5])"
 	@echo "  $(YELLOW)changelog-search$(NC) - Search diff changelogs for a pattern (usage: make changelog-search PATTERN='text' [DAYS=7] [LIMIT=5])"
-	@echo "  $(YELLOW)changelog$(NC) - Generate changelog for a backup (usage: make changelog BACKUP='path')"
+	@echo "  $(YELLOW)changelog$(NC) - Generate changelog for a backup (usage: make changelog BACKUP='path' [FORCE=1])"
 	@echo "  $(YELLOW)changelog-all$(NC) - Generate changelogs for all backups"
 	@echo "  $(YELLOW)lint$(NC)     - Run Python linting and format checks (ruff)"
 	@echo "  $(YELLOW)clean$(NC)    - Clean up temporary files and caches"
 
 # Pull configuration from Home Assistant
+# The rm removes the copy of the Frigate config that earlier versions pulled: rsync does not delete excluded files.
 pull: check-env
 	@echo "$(GREEN)Pulling configuration from Home Assistant...$(NC)"
-	@rsync -avz --delete --exclude-from=.rsync-excludes-pull $(HA_HOST):$(HA_REMOTE_PATH) $(LOCAL_CONFIG_PATH)
-	@echo "$(GREEN)Pulling Frigate configuration...$(NC)"
-	@mkdir -p $(FRIGATE_LOCAL_PATH)
-	@rsync -avz $(HA_HOST):$(FRIGATE_REMOTE_PATH)config.yml $(FRIGATE_LOCAL_PATH)
+	@rsync -avz --delete --exclude-from=.rsync-excludes-pull "$(HA_HOST):$(HA_REMOTE_PATH)" "$(LOCAL_CONFIG_PATH)"
+	@rm -f "$(LOCAL_CONFIG_PATH)frigate_config.yml"
+	@if [ -n "$(FRIGATE_REMOTE_PATH)" ]; then \
+		echo "$(GREEN)Pulling Frigate configuration...$(NC)"; \
+		mkdir -p "$(FRIGATE_LOCAL_PATH)" && \
+		rsync -avz "$(HA_HOST):$(FRIGATE_REMOTE_PATH)config.yml" "$(FRIGATE_LOCAL_PATH)"; \
+	fi
 	@echo "$(GREEN)Configuration pulled successfully!$(NC)"
 	@echo "$(YELLOW)Running validation to ensure integrity...$(NC)"
 	@$(MAKE) validate
 
 # Push configuration to Home Assistant (with pre-validation)
 push: check-env
+	@if [ -n "$(FRIGATE_REMOTE_PATH)" ] && [ -f "$(FRIGATE_LOCAL_PATH)config.yml" ] && \
+		[ -n "$$(rsync -cinu --existing "$(HA_HOST):$(FRIGATE_REMOTE_PATH)config.yml" "$(FRIGATE_LOCAL_PATH)")" ]; then \
+		echo "$(RED)The Frigate config on the server is newer than $(FRIGATE_LOCAL_PATH)config.yml.$(NC)" >&2; \
+		echo "$(YELLOW)If you edited the local file, save a copy first. Then get the server's file and push again:$(NC)" >&2; \
+		echo "  rsync -avz '$(HA_HOST):$(FRIGATE_REMOTE_PATH)config.yml' '$(FRIGATE_LOCAL_PATH)'" >&2; \
+		exit 1; \
+	fi
 	@echo "$(GREEN)Validating configuration before push...$(NC)"
 	@$(MAKE) validate
 	@echo "$(GREEN)Validation passed! Pushing to Home Assistant...$(NC)"
-	@rsync -avz --delete --exclude-from=.rsync-excludes-push $(LOCAL_CONFIG_PATH) $(HA_HOST):$(HA_REMOTE_PATH)
-	@if [ -f "$(FRIGATE_LOCAL_PATH)config.yml" ]; then \
+	@rsync -avz --delete --exclude-from=.rsync-excludes-push "$(LOCAL_CONFIG_PATH)" "$(HA_HOST):$(HA_REMOTE_PATH)"
+	@if [ -n "$(FRIGATE_REMOTE_PATH)" ] && [ -f "$(FRIGATE_LOCAL_PATH)config.yml" ]; then \
 		echo "$(GREEN)Pushing Frigate configuration...$(NC)"; \
-		rsync -avz $(FRIGATE_LOCAL_PATH)config.yml $(HA_HOST):$(FRIGATE_REMOTE_PATH); \
+		rsync -avz "$(FRIGATE_LOCAL_PATH)config.yml" "$(HA_HOST):$(FRIGATE_REMOTE_PATH)" || exit 1; \
 		echo "$(GREEN)Copying Frigate config to HA config folder for backups...$(NC)"; \
-		rsync -avz $(FRIGATE_LOCAL_PATH)config.yml $(HA_HOST):$(HA_REMOTE_PATH)frigate_config.yml; \
+		rsync -avz "$(FRIGATE_LOCAL_PATH)config.yml" "$(HA_HOST):$(HA_REMOTE_PATH)frigate_config.yml"; \
 	fi
 	@echo "$(GREEN)Configuration pushed successfully!$(NC)"
 	@echo "$(GREEN)Reloading Home Assistant configuration...$(NC)"
-	@$(UV_RUN) python $(TOOLS_PATH)/ha_cli.py reload
+	@$(UV_RUN) python "$(TOOLS_PATH)/ha_cli.py" reload
 	@echo "$(GREEN)Configuration deployment complete!$(NC)"
 
 # Run all validation tests
 validate: check-setup
 	@echo "$(GREEN)Running Home Assistant configuration validation...$(NC)"
-	@$(UV_RUN) python $(TOOLS_PATH)/ha_cli.py validate
+	@$(UV_RUN) python "$(TOOLS_PATH)/ha_cli.py" validate --config "$(LOCAL_CONFIG_PATH)"
+	@if [ -n "$(FRIGATE_REMOTE_PATH)" ] && [ -f "$(FRIGATE_LOCAL_PATH)config.yml" ]; then \
+		$(UV_RUN) python -m tools.check_frigate_config "$(FRIGATE_LOCAL_PATH)config.yml"; \
+	fi
 
 # Run the pytest test suite
 test: check-setup
@@ -110,7 +138,7 @@ update-deps:
 # Create backup of current configuration
 backup:
 	@echo "$(GREEN)Creating backup of current configuration...$(NC)"
-	@mkdir -p $(BACKUP_DIR)
+	@mkdir -p "$(BACKUP_DIR)"
 	@timestamp=$$(date +%Y%m%d_%H%M%S); \
 	backup_name="$(BACKUP_DIR)/ha_config_$$timestamp"; \
 	while [ -e "$$backup_name.tar.gz" ]; do \
@@ -118,25 +146,26 @@ backup:
 		timestamp=$$(date +%Y%m%d_%H%M%S); \
 		backup_name="$(BACKUP_DIR)/ha_config_$$timestamp"; \
 	done; \
+	partial="$$backup_name.$$$$.partial"; \
 	set -- "$(LOCAL_CONFIG_PATH)"; \
 	if [ -d "$(FRIGATE_LOCAL_PATH)" ]; then set -- "$$@" "$(FRIGATE_LOCAL_PATH)"; fi; \
-	if ! tar -czf "$$backup_name.tar.gz" -- "$$@"; then \
+	if ! (umask 077; tar -czf "$$partial" -- "$$@"); then \
 		echo "$(RED)Backup failed; no archive was created$(NC)" >&2; \
-		rm -f "$$backup_name.tar.gz"; \
+		rm -f "$$partial"; \
 		exit 1; \
 	fi; \
-	if ! tar -tzf "$$backup_name.tar.gz" >/dev/null; then \
+	if ! tar -tzf "$$partial" >/dev/null; then \
 		echo "$(RED)Backup failed integrity verification$(NC)" >&2; \
-		rm -f "$$backup_name.tar.gz"; \
+		rm -f "$$partial"; \
 		exit 1; \
 	fi; \
-	if ! chmod 600 "$$backup_name.tar.gz"; then \
+	if ! chmod 600 "$$partial" || ! mv "$$partial" "$$backup_name.tar.gz"; then \
 		echo "$(RED)Backup failed to apply restrictive permissions$(NC)" >&2; \
-		rm -f "$$backup_name.tar.gz"; \
+		rm -f "$$partial"; \
 		exit 1; \
 	fi; \
 	echo "$(GREEN)Backup created: $$backup_name.tar.gz$(NC)"; \
-	if $(UV_RUN) python $(TOOLS_PATH)/generate_changelog.py "$$backup_name.tar.gz"; then \
+	if $(UV_RUN) python "$(TOOLS_PATH)/generate_changelog.py" "$$backup_name.tar.gz"; then \
 		echo "$(GREEN)Changelog generated$(NC)"; \
 	else \
 		echo "$(YELLOW)Warning: changelog generation failed$(NC)" >&2; \
@@ -144,19 +173,19 @@ backup:
 
 # Search backup archives for a pattern
 backup-search:
-	@$(UV_RUN) python $(TOOLS_PATH)/search_backups.py $(if $(DAYS),--days $(DAYS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(CONTEXT),-C $(CONTEXT),) "$(PATTERN)"
+	@$(UV_RUN) python "$(TOOLS_PATH)/search_backups.py" $(if $(DAYS),--days $(DAYS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(CONTEXT),-C $(CONTEXT),) "$$PATTERN"
 
 # Search diff changelogs for a pattern
 changelog-search:
-	@$(UV_RUN) python $(TOOLS_PATH)/search_backups.py --changelogs $(if $(DAYS),--days $(DAYS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(CONTEXT),-C $(CONTEXT),) "$(PATTERN)"
+	@$(UV_RUN) python "$(TOOLS_PATH)/search_backups.py" --changelogs $(if $(DAYS),--days $(DAYS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(CONTEXT),-C $(CONTEXT),) "$$PATTERN"
 
 # Generate changelog for a specific backup
 changelog:
-	@$(UV_RUN) python $(TOOLS_PATH)/generate_changelog.py "$(BACKUP)"
+	@$(UV_RUN) python "$(TOOLS_PATH)/generate_changelog.py" $(if $(FORCE),--force,) "$(BACKUP)"
 
 # Generate changelogs for all backups
 changelog-all:
-	@$(UV_RUN) python $(TOOLS_PATH)/generate_changelog.py --generate-all
+	@$(UV_RUN) python "$(TOOLS_PATH)/generate_changelog.py" --generate-all
 
 # Set up Python environment and dependencies
 setup:
@@ -183,53 +212,57 @@ status: check-setup
 	fi
 	@echo ""
 	@echo "$(YELLOW)Entity Summary:$(NC)"
-	@$(UV_RUN) python -m tools.validators.references --no-summary
+	@$(UV_RUN) python -m tools.validators.references --no-summary "$(LOCAL_CONFIG_PATH)"
 
 # Reload Home Assistant configuration via API
 reload: check-setup
 	@echo "$(GREEN)Reloading Home Assistant configuration...$(NC)"
-	@$(UV_RUN) python $(TOOLS_PATH)/ha_cli.py reload
+	@$(UV_RUN) python "$(TOOLS_PATH)/ha_cli.py" reload
 
 # Format YAML files (specific files or all in config directory)
+# The traps stop the loops on Ctrl+C where sh is bash (macOS). It would go on, because uv exits normally.
 format-yaml:
 	@echo "$(GREEN)Formatting YAML files...$(NC)"
-	@if [ -n "$(FILES)" ]; then \
+	@trap "exit 130" INT; \
+	if [ -n "$(FILES)" ]; then \
 		echo "Formatting specified files: $(FILES)"; \
 		for file in $(FILES); do \
 			if [ -f "$$file" ]; then \
 				echo "Formatting: $$file"; \
-				$(UV_RUN) python $(TOOLS_PATH)/format_yaml.py "$$file" || exit 1; \
+				$(UV_RUN) python "$(TOOLS_PATH)/format_yaml.py" "$$file" || failed=1; \
 			else \
 				echo "$(YELLOW)Warning: File not found: $$file$(NC)"; \
 			fi; \
 		done; \
 	else \
 		echo "Formatting all YAML files in $(LOCAL_CONFIG_PATH) directory..."; \
-		for file in $$(find $(LOCAL_CONFIG_PATH) -name "*.yaml" -o -name "*.yml"); do \
-			if [ -f "$$file" ]; then \
+		find "$(LOCAL_CONFIG_PATH)" -type f \( -name "*.yaml" -o -name "*.yml" \) -exec sh -c '\
+			trap "exit 130" INT; \
+			for file do \
 				echo "Formatting: $$file"; \
-				$(UV_RUN) python $(TOOLS_PATH)/format_yaml.py "$$file" || exit 1; \
-			fi; \
-		done; \
-	fi
+				$(UV_RUN) python "$(TOOLS_PATH)/format_yaml.py" "$$file" || failed=1; \
+			done; \
+			exit $${failed:-0}' sh {} + || failed=1; \
+	fi; \
+	[ -z "$$failed" ]
 	@echo "$(GREEN)YAML formatting complete!$(NC)"
 
 # Run Python linting, type checking, and format checks
 lint: check-setup
 	@echo "$(GREEN)Checking Python formatting...$(NC)"
-	@$(UV_RUN) ruff format --check $(TOOLS_PATH)/ tests/
+	@$(UV_RUN) ruff format --check "$(TOOLS_PATH)/" tests/
 	@echo "$(GREEN)Running Python linter...$(NC)"
-	@$(UV_RUN) ruff check $(TOOLS_PATH)/ tests/
+	@$(UV_RUN) ruff check "$(TOOLS_PATH)/" tests/
 	@echo "$(GREEN)Running mypy type checker...$(NC)"
-	@$(UV_RUN) mypy $(TOOLS_PATH)/ --exclude "tests/" --exclude "tools/_dev/"
+	@$(UV_RUN) mypy "$(TOOLS_PATH)/" --exclude "tests/" --exclude "tools/_dev/"
 	@echo "$(GREEN)All lint checks passed!$(NC)"
 
 # Auto-fix Python lint and formatting issues
 lint-fix: check-setup
 	@echo "$(GREEN)Fixing Python formatting...$(NC)"
-	@$(UV_RUN) ruff format $(TOOLS_PATH)/ tests/
+	@$(UV_RUN) ruff format "$(TOOLS_PATH)/" tests/
 	@echo "$(GREEN)Fixing Python lint issues...$(NC)"
-	@$(UV_RUN) ruff check --fix $(TOOLS_PATH)/ tests/
+	@$(UV_RUN) ruff check --fix "$(TOOLS_PATH)/" tests/
 	@echo "$(GREEN)Lint fixes applied!$(NC)"
 
 # Clean up temporary files
@@ -238,7 +271,7 @@ clean:
 	@find . -name "*.pyc" -delete
 	@find . -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 	@find . -name "*.log" -delete 2>/dev/null || true
-	@rm -rf config/.cache/validators/ .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage
+	@rm -rf "$(LOCAL_CONFIG_PATH).cache/validators/" .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage
 	@echo "$(GREEN)Cleanup complete!$(NC)"
 
 # Check if setup is complete
@@ -259,6 +292,13 @@ check-env:
 		echo "$(YELLOW)Example: HA_HOST=homeassistant.local$(NC)"; \
 		exit 1; \
 	fi
+	@for setting in "HA_REMOTE_PATH=$(HA_REMOTE_PATH)" "FRIGATE_LOCAL_PATH=$(FRIGATE_LOCAL_PATH)" \
+		$(if $(FRIGATE_REMOTE_PATH),"FRIGATE_REMOTE_PATH=$(FRIGATE_REMOTE_PATH)"); do \
+		case "$$setting" in \
+			*=?*/) ;; \
+			*) echo "$(RED)Error: $$setting must be a folder that ends with a slash. Please correct it in your .env file.$(NC)"; exit 1 ;; \
+		esac; \
+	done
 	@if [ ! -f ".env" ]; then \
 		echo "$(YELLOW)Warning: .env file not found. Copy .env.example to .env and configure your settings.$(NC)"; \
 	fi
@@ -268,17 +308,17 @@ check-env:
 
 # Pull only storage files (for development)
 pull-storage:
-	@rsync -avz $(HA_HOST):$(HA_REMOTE_PATH).storage/ $(LOCAL_CONFIG_PATH).storage/
+	@rsync -avzR --exclude-from=.rsync-excludes-pull "$(HA_HOST):$(HA_REMOTE_PATH)./.storage/" "$(LOCAL_CONFIG_PATH)"
 
 # Individual validation targets
 validate-yaml: check-setup
-	@$(UV_RUN) python -m tools.validators.yaml
+	@$(UV_RUN) python -m tools.validators.yaml "$(LOCAL_CONFIG_PATH)"
 
 validate-references: check-setup
-	@$(UV_RUN) python -m tools.validators.references
+	@$(UV_RUN) python -m tools.validators.references "$(LOCAL_CONFIG_PATH)"
 
 validate-ha: check-setup
-	@$(UV_RUN) python -m tools.validators.ha_official
+	@$(UV_RUN) python -m tools.validators.ha_official "$(LOCAL_CONFIG_PATH)"
 
 # SSH connectivity test
 test-ssh:

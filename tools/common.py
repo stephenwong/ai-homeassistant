@@ -7,9 +7,9 @@ import re
 import stat
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 from urllib.parse import urlparse
 
 from tools.validators.base import (  # noqa: F401 — re-exported
@@ -17,6 +17,9 @@ from tools.validators.base import (  # noqa: F401 — re-exported
     ValidatorBase,
     format_diagnostics,
 )
+
+if sys.platform != "win32":
+    import fcntl
 
 DEFAULT_HA_URL = "http://homeassistant.local:8123"
 DEFAULT_HA_TIMEOUT = 10
@@ -37,6 +40,10 @@ def load_env_file(path: Path | None = None) -> None:
     python-dotenv convention) — shell-set values win, so a freshly rotated
     HA_TOKEN isn't silently overwritten by a stale .env entry.
 
+    Accepts an ``export`` prefix, quotes, and a comment after the value. The last
+    line for a name wins. The Makefile reads ``.env`` by the same rules, so change
+    both together.
+
     Args:
         path: Optional explicit path to the .env file. Defaults to
             ``<project_root>/.env``.
@@ -44,14 +51,24 @@ def load_env_file(path: Path | None = None) -> None:
     env_file = path or (Path(__file__).parent.parent / ".env")
     if not env_file.exists():
         return
-    with env_file.open(encoding="utf-8") as f:
+    values: dict[str, str] = {}
+    with env_file.open(encoding="utf-8-sig", errors="replace") as f:
         for raw_line in f:
             line = raw_line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, value = line.split("=", 1)
-                key = key.strip()
-                if key and key not in os.environ:
-                    os.environ[key] = value.strip().strip('"').strip("'")
+                key = re.sub(r"^export\s+", "", key).strip()
+                value = value.strip()
+                quoted = re.match(r"""(["'])(.*?)\1\s*(?:#.*)?$""", value)
+                if quoted:
+                    value = quoted.group(2)
+                else:
+                    value = re.split(r"(?:^|\s)#", value, maxsplit=1)[0].strip()
+                    value = value.strip('"').strip("'")
+                if key:
+                    values[key] = value
+    for key, value in values.items():
+        os.environ.setdefault(key, value)
 
 
 def get_env_int(name: str, default: int, *, minimum: int = 1) -> tuple[int, str | None]:
@@ -86,7 +103,7 @@ def get_ha_config(*, warning_stream: TextIO | None = None) -> tuple[str, str, in
     """
     load_env_file()
     url = os.getenv("HA_URL", DEFAULT_HA_URL)
-    token = os.getenv("HA_TOKEN", "")
+    token = os.getenv("HA_TOKEN", "").strip()
     timeout, warning = get_env_int("HA_REQUEST_TIMEOUT", DEFAULT_HA_TIMEOUT)
     if warning and warning_stream is not None:
         print(f"WARN: {warning}", file=warning_stream)
@@ -166,6 +183,21 @@ def resolve_summary(args: argparse.Namespace) -> bool:
     return not _is_tty()
 
 
+class StoreOnce(argparse.Action):
+    """Store one value and refuse a repeated option instead of dropping a value."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "given more than once")
+        setattr(namespace, self.dest, values)
+
+
 def resolve_max_chars(args: argparse.Namespace, summary: bool) -> int | None:
     """Resolve effective --max-chars: explicit flag > HA_CLI_MAX_CHARS env > default.
 
@@ -202,6 +234,7 @@ def add_output_shape_args(
     if pick:
         parser.add_argument(
             "--pick",
+            action=StoreOnce,
             metavar="FIELDS",
             help="Keep only specified JSON keys (comma-separated)",
         )
@@ -265,6 +298,23 @@ def status_line(
     return f"{status} {description}{suffix}"
 
 
+def hide_quoted_yaml(text: str) -> str:
+    """Cut the YAML that HA quotes in an error: it can hold resolved secrets.
+
+    A number can be a secret too, such as an alarm code. ``True``, ``False`` and
+    ``None`` stay, because ``Got True`` explains an unquoted ``on``.
+    """
+    # Jinja's own "expected token 'x', got 'y'" is a reason, so step over it.
+    text = re.sub(
+        r"(expected token '[^']*', got '[^']*')"
+        r"|(\. Got |', got )(?!(?:True|False|None)\b).*",
+        lambda m: m[1] or f"{m[2]}...",
+        text,
+    )
+    # An input that contains ". Got " has lost its end above, so cut the whole rest.
+    return re.sub(r"(?<= with inputs )\{(?:.*\}(?=: )|.*)", "...", text)
+
+
 def add_config_dir_arg(parser: argparse.ArgumentParser, *, help: str) -> None:
     """Attach the shared ``--config``/``-c`` directory option to a command."""
     parser.add_argument(
@@ -273,6 +323,26 @@ def add_config_dir_arg(parser: argparse.ArgumentParser, *, help: str) -> None:
         default="config",
         help=help,
     )
+
+
+@contextlib.contextmanager
+def folder_lock(folder: Path) -> Iterator[None]:
+    """Let only one command at a time read, change and replace a file in *folder*.
+
+    The lock is on the folder because an atomic write replaces the file itself.
+    Native Windows has no ``fcntl`` and NFS cannot lock a folder, so there the
+    commands run without a lock.
+    """
+    if sys.platform == "win32":
+        yield
+    else:
+        lock_fd = os.open(folder, os.O_RDONLY)
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock_fd)
 
 
 def atomic_replace(
@@ -289,7 +359,9 @@ def atomic_replace(
     The callbacks deliberately own serialization and validation so their exception
     types and return contracts remain with the caller. This helper owns only the
     shared temporary-file, permission, replacement, and cleanup lifecycle.
+    A symbolic link stays in place; the file it points to is replaced.
     """
+    path = path.resolve()
     tmp_path = temp_path
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     try:
@@ -316,14 +388,15 @@ def atomic_replace(
 def atomic_write_text(path: Path, content: str) -> bool:
     """Write *content* to *path* atomically via temp file + ``os.replace``.
 
-    Writes to a sibling temp file (``<path>.tmp``), flushes, fsyncs, then
-    atomically renames into place. Returns ``True`` on success. On ``OSError``,
-    warns to stderr, cleans up the temp file, and returns ``False``.
+    Writes to a sibling temp file, flushes, fsyncs, then atomically renames into
+    place. Returns ``True`` on success. On ``OSError``, warns to stderr, cleans up
+    the temp file, and returns ``False``.
 
-    The temp file is named ``path.with_suffix(path.suffix + ".tmp")``, which
-    preserves the extension (e.g. ``foo.json`` → ``foo.json.tmp``).
+    The temp file is named after the file and this process (e.g. ``foo.json`` →
+    ``foo.json.4711.tmp``), so that two processes never share it.
     """
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    path = path.resolve()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
 
     def write_temp(temp_path: Path) -> None:
         with temp_path.open("w", encoding="utf-8") as f:
@@ -354,6 +427,10 @@ class MissingTokenError(HARequestError):
     catchers continue to work — only callers that want to distinguish the
     token-missing case need the narrower type.
     """
+
+
+class HAAuthError(HARequestError):
+    """Raised when Home Assistant refuses the token, or the token is malformed."""
 
 
 def fail_stderr(msg: str) -> int:

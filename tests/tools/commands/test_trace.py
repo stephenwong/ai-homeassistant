@@ -4,6 +4,7 @@ import json
 from argparse import Namespace
 from unittest.mock import patch
 
+import pytest
 import requests
 
 from tests.helpers import make_parser, make_response, parse_command_args
@@ -264,6 +265,26 @@ class TestRun:
 
         assert result[0]["trigger"] == "newer"
 
+    def test_summarize_trace_list_ignores_evaluations_that_did_not_fire(self):
+        def entry(item_id, start, **extra):
+            return {"item_id": item_id, "timestamp": {"start": start}, **extra}
+
+        result = _summarize_trace_list(
+            [
+                entry("ran", "2026-01-01T00:00:00+00:00"),
+                entry("ran", "2026-01-02T00:00:00+00:00", not_triggered=True),
+                entry("ran", "2026-01-03T00:00:00+00:00", not_triggered=True),
+                entry("never", "2026-01-04T00:00:00+00:00", not_triggered=True),
+                entry("never", "2026-01-05T00:00:00+00:00", not_triggered=True),
+            ]
+        )
+
+        assert [item["item_id"] for item in result] == ["ran", "never"]
+        assert result[0]["timestamp"] == "2026-01-01T00:00:00+00:00"
+        assert "not_triggered" not in result[0]
+        assert result[1]["not_triggered"] is True
+        assert all("runs" not in item for item in result)
+
     def test_malformed_trace_list_response_returns_error(self, mock_client, capsys):
         mock_client.command.return_value = {"not": "a list"}
 
@@ -372,6 +393,21 @@ class TestRun:
         captured = capsys.readouterr()
         assert "ignored" in captured.err
 
+    def test_first_plus_entity_id_warns_in_summary(self, mock_client, capsys):
+        """The warning must also reach callers whose output is piped."""
+        mock_client.command.side_effect = [
+            SAMPLE_TRACES,
+            {"trace": {}, "item_id": "morning_routine"},
+        ]
+        args = make_args(
+            entity_id="automation.morning_routine",
+            first=3,
+            summary=True,
+            no_summary=False,
+        )
+        assert trace_cmd.run(args) == 0
+        assert "--first is ignored" in capsys.readouterr().err
+
     def test_single_entity_two_step_lookup(self, mock_client, capsys):
         """Single entity calls trace/list then trace/get."""
         mock_client.command.side_effect = [
@@ -446,10 +482,9 @@ class TestRun:
         mock_client.command.return_value = SAMPLE_TRACES
         args = make_args(entity_id="automation.nonexistent")
         assert trace_cmd.run(args) == 1
-        assert (
-            capsys.readouterr().err
-            == "ERROR: No traces found for automation.nonexistent\n"
-        )
+        err = capsys.readouterr().err
+        assert err.startswith("ERROR: No traces found for automation.nonexistent (")
+        assert "HTTP 404" in err
 
     def test_single_entity_trace_get_failure(self, mock_client, capsys):
         """trace/get may fail if run_id expired between list and get."""
@@ -717,7 +752,8 @@ class TestSummaryModeSingle:
             ],
         }
 
-    def test_summary_timestamp_is_start_string(self, mock_client, capsys):
+    @pytest.mark.parametrize("pick", [None, "timestamp"])
+    def test_summary_timestamp_is_start_string(self, mock_client, capsys, pick):
         mock_client.command.return_value = [
             {
                 "item_id": "x",
@@ -729,7 +765,7 @@ class TestSummaryModeSingle:
                 },
             }
         ]
-        args = make_args(summary=True, no_summary=False)
+        args = make_args(summary=True, no_summary=False, pick=pick)
         assert trace_cmd.run(args) == 0
         result = json.loads(capsys.readouterr().out)
         assert result[0]["timestamp"] == "2026-07-02T13:00:00+00:00"
@@ -832,24 +868,24 @@ class TestValidateArgs:
         return Namespace(**defaults)
 
     def test_invalid_entity_id_returns_1(self, capsys):
-        assert _validate_args(self._args(entity_id="not-valid"), summary=False) == 1
+        assert _validate_args(self._args(entity_id="not-valid")) == 1
         assert "Invalid entity_id" in capsys.readouterr().err
 
     def test_first_less_than_1_returns_1(self, capsys):
-        assert _validate_args(self._args(first=0), summary=False) == 1
+        assert _validate_args(self._args(first=0)) == 1
         assert "--first must be >= 1" in capsys.readouterr().err
 
     def test_valid_args_returns_none(self):
-        assert _validate_args(self._args(), summary=False) is None
+        assert _validate_args(self._args()) is None
 
-    def test_first_with_entity_id_warns_in_verbose(self, capsys):
-        assert (
-            _validate_args(
-                self._args(entity_id="automation.foo", first=5), summary=False
-            )
-            is None
-        )
+    def test_first_with_entity_id_warns(self, capsys):
+        args = self._args(entity_id="automation.foo", first=5)
+        assert _validate_args(args) is None
         assert "ignored" in capsys.readouterr().err
+
+    def test_other_domain_returns_1(self, capsys):
+        assert _validate_args(self._args(entity_id="script.goodnight")) == 1
+        assert "supports only automations" in capsys.readouterr().err
 
 
 class TestShapeSingleEntityData:
@@ -880,6 +916,79 @@ class TestShapeSingleEntityData:
         out = _shape_single_entity_data(data, args, summary=True)
         assert out == {"extra": "keep"}
 
+    def test_summary_keeps_picked_config(self):
+        data = {"config": {"x": "y" * 9000}, "trace": {}}
+        args = Namespace(pick="config", max_chars=None, pretty=False)
+        out = _shape_single_entity_data(data, args, summary=True)
+        assert out == {"config": {"x": "y" * 9000}}
+
+    def test_summary_strips_nested_state_attributes(self, capsys):
+        def state(value):
+            return {
+                "entity_id": "media_player.tv",
+                "state": value,
+                "attributes": {"source_list": ["x" * 20] * 400},
+            }
+
+        trigger = {
+            "from_state": state("idle"),
+            "to_state": state("playing"),
+            "others": [state("off")],
+            "payload_json": {"attributes": {"kept": 1}},
+        }
+        data = {
+            "trace": {
+                "trigger/0": [{"changed_variables": {"trigger": trigger}}],
+                "action/0": [{"path": "action/0"}],
+            }
+        }
+        args = Namespace(pick=None, max_chars=None, pretty=False)
+        out = _shape_single_entity_data(data, args, summary=True)
+        assert "_truncated" not in out
+        assert out["trace"]["trigger/0"][0]["changed_variables"]["trigger"] == {
+            "from_state": {"entity_id": "media_player.tv", "state": "idle"},
+            "to_state": {"entity_id": "media_player.tv", "state": "playing"},
+            "others": [{"entity_id": "media_player.tv", "state": "off"}],
+            "payload_json": {"attributes": {"kept": 1}},
+        }
+        assert capsys.readouterr().err == ""
+
+    def test_pretty_has_no_default_limit(self):
+        data = {
+            "config": {"x": "y" * 9000},
+            "trace": {f"action/{i}": [{"path": f"action/{i}"}] for i in range(5)},
+        }
+        args = Namespace(pick=None, max_chars=None, pretty=True)
+        assert _shape_single_entity_data(data, args, summary=True) == data
+
+        args = Namespace(pick=None, max_chars=500, pretty=True)
+        out = _shape_single_entity_data(data, args, summary=True)
+        assert out["_truncated"] is True
+
+    def test_max_chars_drops_picked_fields(self, capsys):
+        data = {"config": {"x": "y" * 9000}, "trace": {"action/0": []}}
+        args = Namespace(pick="config", max_chars=500, pretty=False)
+        out = _shape_single_entity_data(data, args, summary=False)
+        assert out["_truncated"] is True
+        assert len(json.dumps(out, separators=(",", ":"))) <= 500
+        assert "dropped 1/1 keys" in capsys.readouterr().err
+
+    def test_max_chars_not_met_names_real_size(self, capsys):
+        steps = {"trigger/0": [{"path": "trigger/0"}], "action/0": [{"path": "a"}]}
+        data = {"config": {"x": "y" * 9000}, "trace": steps}
+        args = Namespace(pick=None, max_chars=500, pretty=False)
+        out = _shape_single_entity_data(data, args, summary=False)
+        size = len(json.dumps(out, separators=(",", ":")))
+        err = capsys.readouterr().err
+        assert f"could not be cut to 500 chars, it has {size} chars" in err
+
+    def test_max_chars_keeps_single_large_step_with_notice(self, capsys):
+        data = {"trace": {"action/0": [{"result": "y" * 9000}]}}
+        args = Namespace(pick=None, max_chars=500, pretty=False)
+        out = _shape_single_entity_data(data, args, summary=False)
+        assert out == data
+        assert "could not be cut to 500 chars" in capsys.readouterr().err
+
     def test_max_chars_invokes_cap_trace_dict(self):
         data = {"trace": {f"step_{i}": {"x": i} for i in range(50)}}
         args = Namespace(pick=None, max_chars=200, pretty=False)
@@ -901,6 +1010,12 @@ class TestShapeListData:
         args = Namespace(first=None, pick="a", max_chars=None)
         out = _shape_list_data(data, args, summary=False)
         assert out == [{"a": 1}, {"a": 3}]
+
+    def test_summary_keeps_picked_error(self):
+        data = [{"item_id": "a", "error": "boom", "run_id": "r"}]
+        args = Namespace(first=None, pick="item_id,error", max_chars=None, pretty=False)
+        out = _shape_list_data(data, args, summary=True)
+        assert out == [{"item_id": "a", "error": "boom"}]
 
     def test_no_shaping_flags_returns_unchanged(self):
         data = [{"x": 1}]

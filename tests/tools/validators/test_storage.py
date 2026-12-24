@@ -63,6 +63,15 @@ class TestLoadStorageRegistry:
         result = load_storage_registry(path, list_key="entities", key_field="entity_id")
         assert result == {}
 
+    def test_missing_extra_list_is_accepted(self, registry_file):
+        result = load_storage_registry(
+            registry_file,
+            list_key="entities",
+            key_field="entity_id",
+            extra_list_key="child_entities",
+        )
+        assert set(result) == {"sensor.one", "sensor.two"}
+
     def test_raises_when_list_key_missing(self, tmp_path):
         path = tmp_path / "core.entity_registry"
         path.write_text(json.dumps({"data": {}}))

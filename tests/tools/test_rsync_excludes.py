@@ -64,6 +64,13 @@ def remote_dir(tmp_path):
     (remote / "backups" / "backup.tar").write_text("backup_data")
     (remote / "www" / "index.html").write_text("<html>dashboard</html>")
     (remote / "custom_components" / "my_comp.py").write_text("custom_code")
+    (remote / ".shopping_list.json").write_text("milk, eggs")
+    (remote / "ip_bans.yaml").write_text("203.0.113.9: {}")
+    (remote / ".HA_VERSION").write_text("2026.12.2")
+    (remote / "zigbee.db").write_text("live")
+    (remote / ".cache" / "nest").mkdir(parents=True)
+    (remote / ".cache" / "nest" / "clip.mp4").write_text("clip")
+    (remote / "frigate_config.yml").write_text("cameras: new")
 
     (remote / "configuration.yaml").write_text("homeassistant: old")
     (remote / "automations.yaml").write_text("automation: old")
@@ -123,19 +130,50 @@ def test_push_updates_config_files(local_dir, remote_dir):
         ("backups/backup.tar", None),
         ("www/index.html", "<html>dashboard</html>"),
         ("custom_components/my_comp.py", "custom_code"),
+        (".shopping_list.json", "milk, eggs"),
+        ("ip_bans.yaml", "203.0.113.9: {}"),
+        (".HA_VERSION", "2026.12.2"),
+        ("zigbee.db", "live"),
+        (".cache/nest/clip.mp4", "clip"),
+        ("frigate_config.yml", "cameras: new"),
     ],
-    ids=["storage", "backups", "www", "custom-components"],
 )
+@pytest.mark.parametrize("old_local_copies", [False, True])
 def test_push_preserves_remote_runtime_paths(
-    local_dir, remote_dir, relative_path, expected_content
+    local_dir, remote_dir, relative_path, expected_content, old_local_copies
 ):
     """Push preserves protected remote runtime paths."""
+    if old_local_copies:
+        for name in (
+            ".shopping_list.json",
+            ".HA_VERSION",
+            "zigbee.db",
+            "frigate_config.yml",
+        ):
+            (local_dir / name).write_text("old")
     run_rsync(local_dir, remote_dir, PUSH_EXCLUDES)
 
     preserved = remote_dir / relative_path
     assert preserved.exists()
     if expected_content is not None:
         assert preserved.read_text() == expected_content
+
+
+def test_push_does_not_upload_validator_cache(local_dir, remote_dir):
+    """Results of the local validators stay on this computer."""
+    (local_dir / ".cache" / "validators").mkdir(parents=True)
+
+    run_rsync(local_dir, remote_dir, PUSH_EXCLUDES)
+
+    assert not (remote_dir / ".cache" / "validators").exists()
+
+
+@pytest.mark.parametrize("name", [".cache", "frigate_config.yml"])
+def test_pull_skips_files_that_belong_to_the_server(pull_dir, remote_dir, name):
+    """Pull leaves out the server's cache and its copy of the Frigate config."""
+    run_rsync(remote_dir, pull_dir, PULL_EXCLUDES)
+
+    assert not (pull_dir / name).exists()
 
 
 def test_pull_excludes_auth_tokens(pull_dir, remote_dir):
@@ -199,6 +237,19 @@ def test_pull_excludes_auth_file(tmp_path, pull_dir):
     assert not (pull_dir / ".storage" / "auth").exists(), (
         ".storage/auth file should NOT be pulled"
     )
+
+
+def test_pull_excludes_totp_seeds_and_backup_password(tmp_path, pull_dir):
+    """Pull excludes the authenticator app seeds and the automatic backup password."""
+    storage = tmp_path / "remote" / ".storage"
+    storage.mkdir(parents=True)
+    for name in ("auth_module.totp", "backup", "core.entity_registry"):
+        (storage / name).write_text("{}")
+
+    run_rsync(storage.parent, pull_dir, PULL_EXCLUDES)
+
+    pulled = [path.name for path in (pull_dir / ".storage").iterdir()]
+    assert pulled == ["core.entity_registry"]
 
 
 def test_pull_excludes_trace_saved_traces(pull_dir, remote_dir):

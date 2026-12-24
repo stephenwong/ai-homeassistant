@@ -1,5 +1,7 @@
 """Re-import tests for moved validators under tools/validators/."""
 
+from pathlib import Path
+
 import pytest
 
 from tools.validators.duplicate_ids import DuplicateIDValidator
@@ -68,13 +70,11 @@ class TestFileDeps:
         assert ".storage/core.device_registry" in deps
         assert ".storage/core.area_registry" in deps
 
-    def test_duplicate_id_validator_file_deps(self):
-        """DuplicateIDValidator reads automations.yaml and scripts.yaml (M10b)."""
-        v = DuplicateIDValidator()
+    def test_duplicate_id_validator_file_deps(self, tmp_path):
+        """DuplicateIDValidator reads the configuration and scripts.yaml (M10b)."""
+        v = DuplicateIDValidator(str(tmp_path))
         deps = v.file_deps()
-        assert "automations.yaml" in deps
-        assert "scripts.yaml" in deps
-        assert len(deps) == 2
+        assert deps == ["automations.yaml", "scripts.yaml", "configuration.yaml"]
 
     def test_service_validator_file_deps(self):
         """ServiceValidator returns empty deps (depends on live HA)."""
@@ -115,11 +115,10 @@ class TestL80FileDeps:
             instance = cls(config_dir=str(config_dir))
             deps = instance.file_deps()
             for pattern in deps:
-                if pattern.startswith("*"):
-                    path = config_dir / ("fixture" + pattern[1:])
-                else:
-                    path = config_dir / pattern
-                    path.parent.mkdir(parents=True, exist_ok=True)
+                path = config_dir / pattern.replace("**", "nested").replace(
+                    "*", "fixture"
+                )
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("{}")
             assert all(any(config_dir.glob(pattern)) for pattern in deps)
             h = compute_hash(Path(config_dir), deps)
@@ -133,3 +132,12 @@ def test_summary_kwarg_forwarded(cls):
     instance = cls(summary=True)
     assert hasattr(instance, "summary")
     assert instance.summary is True
+
+
+def test_validators_do_not_offer_a_start_by_path():
+    """tools/validators/yaml.py hides PyYAML when a file here is run by its path."""
+    import tools.validators
+
+    for path in Path(tools.validators.__file__).parent.glob("*.py"):
+        assert not path.read_bytes().startswith(b"#!"), path.name
+        assert not path.stat().st_mode & 0o111, path.name

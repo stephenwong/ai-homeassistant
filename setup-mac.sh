@@ -10,13 +10,13 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# Read the first value for a key from an environment file.
+# Read the last value for a key from an environment file, as make and load_env_file do.
 read_env_value() {
     local env_file=$1
     local key=$2
 
     if [[ -f "$env_file" ]]; then
-        sed -n "s/^${key}=//p" "$env_file" | head -n 1 || true
+        { cat "$env_file"; echo; } | sed -n "s/^${key}=//p" | tail -n 1 || true
     fi
 }
 
@@ -201,7 +201,7 @@ for key, value in updates.items():
     pattern = rf"^{re.escape(key)}[ \t?]*=.*$"
     replacement = f"{key}={value}"
     if re.search(pattern, text, flags=re.MULTILINE):
-        text = re.sub(pattern, replacement, text, count=1, flags=re.MULTILINE)
+        text = re.sub(pattern, replacement, text, flags=re.MULTILINE)
     else:
         if text and not text.endswith("\n"):
             text += "\n"
@@ -213,6 +213,7 @@ PY
     local ha_mcp_url_value
     ha_mcp_url_value=$(read_env_value ".env" HA_MCP_URL)
     case "$ha_mcp_url_value" in
+        *your_homeassistant_ip*) ;;
         http://*|https://*)
             printf '%s\n' "$ha_mcp_url_value" > .ha-mcp-url
             chmod 600 .ha-mcp-url

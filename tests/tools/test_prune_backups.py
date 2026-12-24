@@ -1,15 +1,23 @@
 """Tests for tools/prune_backups.py - backup retention management."""
 
+import os
 import pathlib
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
 
-from tests.helpers import make_backup_record
+from tests.helpers import copy_tools, make_backup_record, make_tar
 from tools import prune_backups as pb
 from tools import prune_backups as prune
-from tools.backup_common import _BACKUP_RE, parse_backup_filename
+from tools.backup_common import (
+    _BACKUP_RE,
+    changelog_path_for,
+    parse_backup_filename,
+)
+from tools.generate_changelog import generate_for_backup
 from tools.prune_backups import (
     _format_backup_line,
     _format_delete_line,
@@ -27,7 +35,7 @@ from tools.prune_backups import (
 @pytest.fixture
 def frozen_prune_now(monkeypatch):
     """Freeze the clock imported by the pruner for boundary-sensitive tests."""
-    fixed = datetime(2026, 2, 12, 12, 0, tzinfo=UTC)
+    fixed = datetime(2026, 2, 12, 12, 0).astimezone()
 
     class FrozenDateTime(datetime):
         @classmethod
@@ -43,7 +51,7 @@ def _write_same_day_backups(backup_dir, now, count=2):
     old_date = now - timedelta(days=15)
     date_str = old_date.strftime("%Y%m%d")
     filenames = [
-        f"ha_config_{date_str}_{100000 + index * 100000:06d}.tar.gz"
+        f"ha_config_{date_str}_{100000 + index * 10000:06d}.tar.gz"
         for index in range(count)
     ]
     for filename in filenames:
@@ -519,6 +527,69 @@ class TestMain:
             # Kept backup's changelog survives
             assert (backup_dir / fname2.replace(".tar.gz", ".changelog")).exists()
 
+    def test_deleted_changelog_is_appended_to_next_kept(self, backup_dir):
+        """The edit recorded by a deleted snapshot stays in the kept changelogs."""
+        now = datetime.now()
+        for days, time, mode in (
+            (15, "090000", "single"),
+            (12, "090000", "restart"),
+            (12, "090500", "restart"),
+            (10, "090000", "restart"),
+        ):
+            day = (now - timedelta(days=days)).strftime("%Y%m%d")
+            make_tar(
+                backup_dir,
+                {"config/automations.yaml": f"- alias: Hall\n  mode: {mode}\n"},
+                name=f"ha_config_{day}_{time}.tar.gz",
+            )
+        backups = get_backups()
+        for backup in backups:
+            generate_for_backup(backup, backups)
+        _, deleted, kept, later = [changelog_path_for(b).read_text() for b in backups]
+        assert "+  mode: restart" in deleted
+
+        assert main(["--apply", "--min-keep", "1"]) == 0
+        assert not backups[1]["path"].exists()
+        assert changelog_path_for(backups[2]).read_text() == f"{kept}\n{deleted}"
+        assert changelog_path_for(backups[3]).read_text() == later
+
+    @pytest.mark.parametrize("appended", [False, True])
+    def test_interrupted_prune_loses_no_history(
+        self, backup_dir, monkeypatch, appended
+    ):
+        """After Ctrl+C in a deletion, the next run adds the missing history once."""
+        fnames = _write_same_day_backups(backup_dir, datetime.now())
+        deleted, kept = (
+            backup_dir / fname.replace(".tar.gz", ".changelog") for fname in fnames
+        )
+        deleted.write_text("deleted")
+        kept.write_text("kept")
+        original_unlink = pathlib.Path.unlink
+
+        def interrupted_unlink(self, *args, **kwargs):
+            if self != deleted:
+                original_unlink(self, *args, **kwargs)
+            if appended == (self == deleted):
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(pathlib.Path, "unlink", interrupted_unlink)
+            with pytest.raises(KeyboardInterrupt):
+                main(["--apply", "--min-keep", "1"])
+        assert not (backup_dir / fnames[0]).exists()
+        assert deleted.exists()
+
+        assert main(["--apply", "--min-keep", "1"]) == 0
+        assert not deleted.exists()
+        assert kept.read_text() == "kept\ndeleted"
+
+    def test_delete_preview_heading_goes_with_its_rows(self, backup_dir, capsys):
+        fname1, _fname2 = _write_same_day_backups(backup_dir, datetime.now())
+        assert main(["--dry-run"]) == 0
+        captured = capsys.readouterr()
+        assert captured.out.index("Backups to delete:") < captured.out.index(fname1)
+        assert fname1 not in captured.err
+
     def test_weekly_pruning_end_to_end(self, tmp_path, capsys):
         """Two backups in the same week, 35+ days old — only latest survives."""
         backup_dir = tmp_path / "backups"
@@ -675,7 +746,7 @@ class TestL67RootPerms:
     def test_partial_deletion_reports_success_and_remaining(
         self, tmp_path, monkeypatch, capsys
     ):
-        """L67: deleting 3 of 5 must report success, not abort the batch."""
+        """L67: two failed deletions out of four must not abort the batch."""
 
         backup_dir = tmp_path / "backups"
         backup_dir.mkdir()
@@ -698,7 +769,8 @@ class TestL67RootPerms:
         result = main(["--apply", "--min-keep", "1"])
         assert result == 1  # errors occurred
         _, err = capsys.readouterr()
-        assert "failed to delete" in err
+        assert "Deleted 2, failed 2" in err
+        assert len(list(backup_dir.glob("*.tar.gz"))) == 3
 
     def test_delete_error_mocked_not_chmod(self, tmp_path, monkeypatch, capsys):
         """L67: mock Path.unlink instead of chmod (fails open as root)."""
@@ -839,3 +911,48 @@ class TestValidateDeletionSafety:
 
         backups = [{"filename": f"b{i}.tar.gz"} for i in range(10)]
         assert _validate_deletion_safety(backups, backups[:3], min_keep=3) is None
+
+
+def test_backup_dir_from_dotenv(tmp_path):
+    """BACKUP_DIR from .env counts from the repository root; an exported one wins."""
+    tools = copy_tools(tmp_path)
+    (tmp_path / ".env").write_text("BACKUP_DIR=snapshots\n")
+    (tmp_path / "snapshots").mkdir()
+    make_tar(tmp_path / "snapshots", {}, name="ha_config_20260201_120000.tar.gz")
+    (tmp_path / "other").mkdir()
+
+    def prune_output(cwd, **extra):
+        env = {k: v for k, v in os.environ.items() if k != "BACKUP_DIR"}
+        result = subprocess.run(
+            [sys.executable, str(tools / "prune_backups.py")],
+            cwd=cwd,
+            env={**env, "PYTHONPATH": str(tmp_path), **extra},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stderr
+
+    assert "Found 1 backup(s)" in prune_output(tmp_path)
+    assert "Found 1 backup(s)" in prune_output(tmp_path / "other")
+    exported = prune_output(tmp_path, BACKUP_DIR=str(tmp_path / "other"))
+    assert "no backups found" in exported
+
+
+def test_script_output_is_utf8_whatever_the_system_encoding(tmp_path):
+    """Run the real program, because the encoding belongs to the process."""
+    _write_same_day_backups(tmp_path, datetime.now(), count=1)
+    result = subprocess.run(
+        [sys.executable, str(copy_tools(tmp_path) / "prune_backups.py")],
+        capture_output=True,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "PYTHONIOENCODING": "cp1252",
+            "BACKUP_DIR": str(tmp_path),
+        },
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "\u2713 No backups need to be deleted" in result.stdout.decode("utf-8")

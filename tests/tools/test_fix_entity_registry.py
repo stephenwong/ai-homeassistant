@@ -1,8 +1,13 @@
 """Unit tests for tools/fix_entity_registry.py."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
+from tools._dev import fix_entity_registry
 from tools._dev.fix_entity_registry import (
     fix_entity_registry_data,
     main,
@@ -151,7 +156,7 @@ def test_main_applies_changes_atomically(tmp_path: Path, capsys):
                     "entity_id": "automation.notification_letter_box_opened_4",
                     "unique_id": "good_uid",
                 },
-                {"entity_id": "stale.ent", "unique_id": "1638430041429"},
+                {"entity_id": "automation.stale", "unique_id": "1638430041429"},
             ]
         }
     }
@@ -169,3 +174,105 @@ def test_main_applies_changes_atomically(tmp_path: Path, capsys):
         saved_data["data"]["entities"][0]["entity_id"]
         == "automation.notification_letter_box_opened"
     )
+
+
+def test_main_keeps_registry_when_write_fails(tmp_path: Path, capsys):
+    resource = pytest.importorskip("resource")
+    target_file = tmp_path / "core.entity_registry"
+    entities = [
+        {"entity_id": f"sensor.s{i}", "unique_id": f"uid_{i}"} for i in range(200)
+    ]
+    entities.append({"entity_id": "automation.stale", "unique_id": "1638430041429"})
+    original = json.dumps({"data": {"entities": entities}})
+    target_file.write_text(original)
+
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1000, limits[1]))
+    try:
+        exit_code = main(target_file)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+
+    assert exit_code == 1
+    assert target_file.read_text() == original
+    assert list(tmp_path.iterdir()) == [target_file]
+    assert "Done." not in capsys.readouterr().out
+
+
+def test_rename_skipped_when_target_is_in_use(capsys):
+    entities = [
+        {"entity_id": "automation.motion_laundry_light", "unique_id": "live_a"},
+        {"entity_id": "automation.motion_laundry_light_2", "unique_id": "live_b"},
+    ]
+    data = {"data": {"entities": [dict(e) for e in entities], "deleted_entities": []}}
+
+    result, removed, renamed = fix_entity_registry_data(data)
+
+    assert (removed, renamed) == (0, 0)
+    assert result["data"]["entities"] == entities
+    assert "automation.motion_laundry_light_2" in capsys.readouterr().err
+
+
+def test_prune_keeps_other_domains_with_a_listed_unique_id():
+    def section():
+        return [
+            {"entity_id": f"{domain}.x", "unique_id": "garage_door_notification"}
+            for domain in ("automation", "script", "input_boolean")
+        ]
+
+    data = {"data": {"entities": section(), "deleted_entities": section()}}
+
+    result, removed, _ = fix_entity_registry_data(data)
+
+    assert removed == 2
+    for items in result["data"].values():
+        assert [e["entity_id"] for e in items] == ["script.x", "input_boolean.x"]
+
+
+def test_script_reads_its_arguments(tmp_path: Path):
+    def run(arg):
+        return subprocess.run(
+            [sys.executable, fix_entity_registry.__file__, arg],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    shown = run("--help")
+    assert shown.returncode == 0
+    assert "usage" in shown.stdout
+
+    registry = tmp_path / "core.entity_registry"
+    entry = {"entity_id": "automation.stale", "unique_id": "1638430041429"}
+    registry.write_text(json.dumps({"data": {"entities": [entry]}}))
+    assert run(str(registry)).returncode == 0
+    assert json.loads(registry.read_text())["data"]["entities"] == []
+
+
+def test_main_keeps_registry_when_save_fails(tmp_path: Path, monkeypatch, capsys):
+    target_file = tmp_path / "core.entity_registry"
+    entry = {"entity_id": "automation.stale", "unique_id": "1638430041429"}
+    original = json.dumps({"data": {"entities": [entry]}})
+    target_file.write_text(original)
+
+    def fail_replace(*_args, **_kwargs):
+        raise OSError("mock failure")
+
+    monkeypatch.setattr("os.replace", fail_replace)
+    assert main(target_file) == 1
+    assert "mock failure" in capsys.readouterr().err
+    assert target_file.read_text() == original
+    assert list(tmp_path.iterdir()) == [target_file]
+
+
+def test_main_writes_through_a_symbolic_link(tmp_path: Path):
+    target_file = tmp_path / "real.json"
+    entry = {"entity_id": "automation.stale", "unique_id": "1638430041429"}
+    target_file.write_text(json.dumps({"data": {"entities": [entry]}}))
+    link = tmp_path / "core.entity_registry"
+    link.symlink_to(target_file)
+
+    assert main(link) == 0
+
+    assert link.is_symlink()
+    assert json.loads(target_file.read_text())["data"]["entities"] == []

@@ -389,6 +389,8 @@ echo [OK] .env updated with HA_HOST=%HA_HOST% and HA_URL=%HA_URL%
 for /f "tokens=1,* delims==" %%A in ('findstr /b "HA_MCP_URL=" ".env"') do set "MCP_URL=%%B"
 if not defined MCP_URL (
     del /q ".ha-mcp-url" >nul 2>&1
+) else if not "!MCP_URL:your_homeassistant_ip=!"=="!MCP_URL!" (
+    echo [INFO] HA_MCP_URL is still the example value; .ha-mcp-url was not changed.
 ) else if /i "!MCP_URL:~0,7!"=="http://" (
     echo !MCP_URL!> ".ha-mcp-url"
 ) else if /i "!MCP_URL:~0,8!"=="https://" (

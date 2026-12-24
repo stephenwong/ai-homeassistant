@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -35,7 +36,7 @@ def compute_hash_status(config_dir: Path, patterns: list[str]) -> tuple[str, boo
         if p in seen:
             continue
         seen.add(p)
-        sha.update(str(p.relative_to(config_dir)).encode())
+        sha.update(os.fsencode(p.relative_to(config_dir)))
         try:
             sha.update(p.read_bytes())
         except OSError as e:

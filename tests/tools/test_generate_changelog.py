@@ -1,6 +1,9 @@
 """Tests for tools/generate_changelog.py - backup changelog generation."""
 
 import contextlib
+import os
+import subprocess
+import sys
 import tarfile
 from datetime import datetime
 from pathlib import Path
@@ -9,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 import tools.common as tcommon
-from tests.helpers import make_backup_record, make_tar
+from tests.helpers import copy_tools, make_backup_record, make_damaged_tar, make_tar
 from tools.backup_common import backup_path_for_changelog
 from tools.generate_changelog import (
     _collect_file_changes,
@@ -43,15 +46,23 @@ def clear_extract_files_cache():
         ("scripts/debug.sh", True),
         ("tools/test.py", True),
         ("config/data.json", True),
-        ("config/.storage/core.entity_registry", False),
+        ("config/.storage/person", False),
         ("config/secrets.yaml", False),
         ("zigbee2mqtt/state.json", False),
-        ("zigbee2mqtt/log/2026-01-01.log", False),
+        ("zigbee2mqtt/log/2026-01-01/log.txt", False),
         ("config/home-assistant_v2.db", False),
         ("tools/__pycache__/test.pyc", False),
         ("tools/test.pyc", False),
         ("Makefile", True),
         ("image.png", False),
+        ("config/.cache/validators/YAMLValidator.json", False),
+        ("config/blueprints/automation/j.dbrown/motion.yaml", True),
+        ("config/home-assistant_v2.db-wal", False),
+        ("config/home-assistant_v2.db-shm", False),
+        ("config/custom_templates/tools.jinja", True),
+        ("config/zigbee2mqtt/coordinator_backup.json", False),
+        ("config/zigbee2mqtt/secret.yaml", False),
+        ("config/secrets.yml", False),
     ],
 )
 def test_should_include(path, expected):
@@ -72,12 +83,12 @@ class TestExtractFiles:
         tar_path = make_tar(
             tmp_path,
             {
-                "config/.storage/core.entity_registry": '{"data": {}}',
+                "config/.storage/person": '{"data": {}}',
                 "config/test.yaml": "key: value",
             },
         )
         files = extract_files(tar_path)
-        assert "config/.storage/core.entity_registry" not in files
+        assert "config/.storage/person" not in files
         assert "config/test.yaml" in files
 
     def test_handles_invalid_tar(self, tmp_path):
@@ -113,6 +124,17 @@ class TestExtractFiles:
         )
         files = extract_files(tar_path)
         assert "config/binary.yaml" not in files
+
+    @pytest.mark.parametrize("damage", ["cut", "zeros"])
+    def test_damaged_archive_raises_oserror(self, tmp_path, damage):
+        tar_path = make_damaged_tar(tmp_path, damage)
+        with pytest.raises(OSError):
+            extract_files(tar_path)
+
+    def test_valid_utf8_with_nul_is_kept(self, tmp_path):
+        """A text file that a crash filled with zero bytes is not a deleted file."""
+        tar_path = make_tar(tmp_path, {"config/test.yaml": b"a: 1\n\0\0"})
+        assert extract_files(tar_path)["config/test.yaml"] == "a: 1\n\0\0"
 
     def test_same_path_not_re_extracted(self, tmp_path):
         """extract_files caches results so the same archive is only opened once."""
@@ -188,6 +210,27 @@ class TestGenerateChangelog:
         else:
             assert "a/config/test.yaml" in diff
             assert "b/config/test.yaml" in diff
+
+    def test_line_ending_change_is_reported(self, tmp_path):
+        assert _describe_file_change("a.sh", "x\ny\n", "x\r\ny\r\n") == (
+            "  M a.sh (line endings only)",
+            None,
+        )
+        prev, curr = _archive_pair(
+            tmp_path, {"config/a.sh": "x\n"}, {"config/a.sh": "x\r\n"}
+        )
+        assert "No changes detected." not in generate_changelog(curr, prev)
+
+    def test_invalid_utf8_byte_is_not_a_deleted_file(self, tmp_path):
+        text = b"- alias: Kitchen\n"
+        prev, curr = _archive_pair(
+            tmp_path,
+            {"config/automations.yaml": text},
+            {"config/automations.yaml": text + b"- alias: 21\xb0C\n"},
+        )
+        content = generate_changelog(curr, prev)
+        assert "M config/automations.yaml (+1, -0)" in content
+        assert "\n  D " not in content
 
     def test_file_change_collection_keeps_summaries_paired_with_diffs(self):
 
@@ -362,6 +405,16 @@ class TestGenerateForBackup:
             _write_changelog(backup, None)
 
 
+def _archive_pair(tmp_path, *contents):
+    """Create consecutive daily archives and return their records, oldest first."""
+    records = []
+    for day, files in enumerate(contents, start=1):
+        name = f"ha_config_202602{day:02d}_120000.tar.gz"
+        path = make_tar(tmp_path, files, name=name)
+        records.append(make_backup_record(path, name, datetime(2026, 2, day, 12)))
+    return records
+
+
 def _run_main(monkeypatch, backups, *args, backup_dir=None):
     monkeypatch.setattr("sys.argv", ["generate_changelog", *args])
     patches = [patch("tools.generate_changelog.get_backups", return_value=backups)]
@@ -510,6 +563,43 @@ class TestMain:
         assert result == 0
         assert cl_path.read_text() != "old content"
 
+    def test_generate_all_reads_each_archive_once(self, tmp_path, monkeypatch):
+        backups = _archive_pair(
+            tmp_path, *({"config/a.yaml": f"x: {i}\n"} for i in range(5))
+        )
+        assert _run_main(monkeypatch, backups, "--generate-all") == 0
+        assert extract_files.cache_info().misses == 5
+
+    def test_generate_all_survives_non_utf8_member_name(self, tmp_path, monkeypatch):
+        backups = _archive_pair(
+            tmp_path,
+            {"config/a.yaml": "a: 1\n"},
+            {"config/a.yaml": "a: 1\n", "config/K\udcfcche.yaml": "k: 1\n"},
+            {"config/a.yaml": "a: 2\n"},
+        )
+        assert _run_main(monkeypatch, backups, "--generate-all") == 0
+        assert all(changelog_path_for(b).exists() for b in backups)
+
+    def test_changelog_is_private(self, tmp_path):
+        (backup,) = _archive_pair(tmp_path, {"config/a.yaml": "a: 1\n"})
+        old_umask = os.umask(0o022)
+        try:
+            path = generate_for_backup(backup, [backup])
+        finally:
+            os.umask(old_umask)
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    def test_single_backup_needs_force_to_overwrite(self, tmp_path, monkeypatch):
+        (backup,) = _archive_pair(tmp_path, {"config/a.yaml": "a: 1\n"})
+        changelog = changelog_path_for(backup)
+        changelog.write_text("recorded diff")
+
+        assert _run_main(monkeypatch, [backup], backup["filename"]) == 1
+        assert changelog.read_text() == "recorded diff"
+
+        assert _run_main(monkeypatch, [backup], "--force", backup["filename"]) == 0
+        assert "Initial backup" in changelog.read_text()
+
 
 class TestL59AtomicWrite:
     """L59: changelog write is atomic — no partial .changelog on failure."""
@@ -544,7 +634,7 @@ class TestL59AtomicWrite:
         # Original must survive intact
         assert cl_path.read_text() == "original content"
         # No .tmp file left behind
-        assert not (tmp_path / "ha_config_20260201_120000.changelog.tmp").exists()
+        assert list(tmp_path.glob("*.tmp")) == []
 
 
 class TestL60ValueError:
@@ -616,7 +706,7 @@ class TestL63Gaps:
         assert "config/test.yaml" in text
         assert "2 lines" in text
 
-    def test_extract_files_returns_none_on_missing_member(self, tmp_path):
+    def test_extract_files_returns_none_on_missing_member(self, tmp_path, monkeypatch):
         """L63: extractfile() returning None must not crash extract_files."""
 
         tar_path = tmp_path / "test.tar.gz"
@@ -626,8 +716,8 @@ class TestL63Gaps:
             # Simulate a member that exists in the tar index but has no data
             tar.addfile(info)
 
-        result = extract_files(tar_path)
-        assert isinstance(result, dict)
+        monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda self, member: None)
+        assert extract_files(tar_path) == {}
 
     def test_idempotency_of_generated_content(self, tmp_path):
         """L63: running generate twice on the same backup produces identical content."""
@@ -683,3 +773,26 @@ class TestL63Gaps:
         """The shared tar helper accepts a custom archive name."""
         path = make_tar(tmp_path, {"a.yaml": "x"}, name="custom.tar.gz")
         assert path.name == "custom.tar.gz"
+
+
+def test_script_takes_backup_dir_from_dotenv(tmp_path):
+    tools = copy_tools(tmp_path)
+    (tmp_path / ".env").write_text("BACKUP_DIR=snapshots\n")
+    (tmp_path / "snapshots").mkdir()
+    make_tar(tmp_path / "snapshots", {}, name="ha_config_20260201_120000.tar.gz")
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(tmp_path),
+        "HA_URL": "http://127.0.0.1:9",
+        "HA_TOKEN": "dummy",
+    }
+    env.pop("BACKUP_DIR", None)
+    result = subprocess.run(
+        [sys.executable, str(tools / "generate_changelog.py"), "--generate-all"],
+        capture_output=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "snapshots" / "ha_config_20260201_120000.changelog").is_file()

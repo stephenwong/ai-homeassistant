@@ -80,10 +80,25 @@ class TestAddParser:
         out = capsys.readouterr().out
         assert "OVERRIDES" in out
 
+    @pytest.mark.parametrize(
+        "option", ["--only-domains", "--exclude-domains", "--exclude-platforms"]
+    )
+    def test_repeated_list_option_rejected(self, option, capsys):
+        """Also when the first value equals the default of --only-domains."""
+        with pytest.raises(SystemExit) as exc:
+            parse_command_args(
+                "stale-sensors",
+                stale_cmd.add_parser,
+                [option, "sensor", option, "binary_sensor"],
+            )
+        assert exc.value.code == 2
+        assert "given more than once" in capsys.readouterr().err
+
 
 class TestRun:
+    @patch("tools.common._is_tty", return_value=False)
     @patch("tools.commands.stale_sensors.StaleSensorValidator")
-    def test_run_delegates_to_validator(self, mock_val_class):
+    def test_run_delegates_to_validator(self, mock_val_class, _):
         mock_val = MagicMock()
         mock_val.validate_all.return_value = True
         mock_val.warnings = []
@@ -209,6 +224,24 @@ class TestRun:
         mock_val_class.assert_called_once()
         assert mock_val_class.call_args.kwargs["only_domains"] == {"sensor", "light"}
         assert mock_val_class.call_args.kwargs["exclude_domains"] == {"sensor"}
+
+    @patch("tools.commands.stale_sensors.StaleSensorValidator")
+    def test_only_domains_defaults_to_sensor(self, mock_val_class):
+        stale_cmd.run(make_args())
+        assert mock_val_class.call_args.kwargs["only_domains"] == {"sensor"}
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [(None, None), ("", set()), (",", set())],
+        ids=["omitted", "empty", "only-comma"],
+    )
+    @patch("tools.commands.stale_sensors.StaleSensorValidator")
+    def test_empty_exclude_platforms_excludes_nothing(
+        self, mock_val_class, value, expected
+    ):
+        """The validator reads None as "use the default platforms"."""
+        stale_cmd.run(make_args(exclude_platforms=value))
+        assert mock_val_class.call_args.kwargs["exclude_platforms"] == expected
 
     @pytest.mark.parametrize(
         ("fail_on_stale", "validator_result", "expected_exit_code"),

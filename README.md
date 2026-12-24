@@ -64,7 +64,7 @@ flowchart LR
 > **2. Backup** — `make backup` creates a local, mode-600 timestamped configuration snapshot and attempts changelog generation. It is not a native Home Assistant system backup.
 > **3. Edit** — Modify config files locally. `ha_cli edit` preserves YAML formatting. MCP tools provide live lookups and debugging data.<br>
 > **4. Validate** — `make validate` runs 7 validators: YAML syntax, entity/device/area references, duplicate automation IDs, service references, Jinja2 template linting, stale sensor detection, and official HA `check_config`.
-> **5. Push** — `make push` validates then rsyncs to HA, blocking broken configs from reaching the server. `configuration.yaml` changes use Home Assistant's `homeassistant.reload_all`; domain-only changes use targeted reloads. Verify new helpers after deployment.
+> **5. Push** — `make push` validates then rsyncs to HA, blocking broken configs from reaching the server. Every push reloads all YAML configuration with Home Assistant's `homeassistant.reload_all`, because `config/` is git-ignored and changed files cannot be detected. Verify new helpers after deployment.
 
 ### 🔍 Debugging
 
@@ -96,7 +96,7 @@ The toolkit communicates with Home Assistant through four distinct channels, eac
 |---------------|----------|--------|---------|-----------------|
 | **rsync** over SSH | SSH/SFTP | `HA_HOST` | `make pull`, `make push` | Bulk transfer of the config directory tree. Rsync is incremental (only changed files); it pulls `.storage/` registries and YAML/integration config, while push applies `.rsync-excludes-push` and excludes `.storage/`. |
 | **REST API** | HTTP (port 8123) | `HA_URL` + `HA_TOKEN` | `HAClient`, `ha_cli curl`, `make reload`, ServiceValidator, TemplateValidator | Standard HA programmatic interface. Service calls, state queries, config reloads, and template rendering. Validators query `/api/services` and `/api/template` at validation time to catch issues before they reach the server. |
-| **MCP Server** | HTTP (port 9583) | `HA_MCP_URL` in `.env` or `.ha-mcp-url` | AI assistants (OpenCode, Antigravity `agy`, Claude Code) | High-level natural-language HA control designed for AI agents. 88+ tools for entity listing, config inspection, automation management, history queries, and service calls — without needing raw API requests. Used by the automation and debugging workflows; the backup workflow uses Make/CLI commands. |
+| **MCP Server** | HTTP (port 9583) | `.ha-mcp-url` (fallback for Antigravity: `HA_MCP_URL` in `.env`) | AI assistants (OpenCode, Antigravity `agy`, Claude Code) | High-level natural-language HA control designed for AI agents. 88+ tools for entity listing, config inspection, automation management, history queries, and service calls — without needing raw API requests. Used by the automation and debugging workflows; the backup workflow uses Make/CLI commands. |
 | **SSH shell** | SSH | `HA_HOST` | `ha core logs`, addon restart, Lovelace edits | Server-side commands that the REST API can't do. Log viewing (`ha core logs --follow`), addon management (`ha apps restart` for Frigate/Z2M), and direct `.storage/` file edits for Lovelace (which returns 404 from the REST API in storage mode). |
 
 > **One host, four channels.** `HA_HOST` powers both rsync and SSH shell via the same [Advanced SSH & Web Terminal](https://github.com/hassio-addons/addon-ssh) add-on. `HA_URL` and `HA_MCP_URL` are separate HTTP endpoints on the same HA instance.
@@ -157,7 +157,8 @@ The `.env` file should contain:
 HA_TOKEN=your_home_assistant_token
 HA_URL=http://your_homeassistant_host:8123
 
-# MCP Server (for AI assistant integration)
+# MCP Server: AI assistants read the address from .ha-mcp-url (see "MCP Server" below).
+# This line is only a fallback for Antigravity, and the setup scripts copy it to .ha-mcp-url.
 HA_MCP_URL=http://your_homeassistant_ip:9583/private_your_token_here
 
 # SSH Configuration for rsync operations
@@ -284,7 +285,7 @@ uv run python tools/ha_cli.py validate --quiet      # Suppress success output
 uv run python tools/ha_cli.py edit automations                 # List all automations
 uv run python tools/ha_cli.py edit automations "Name"          # Show one automation
 uv run python tools/ha_cli.py edit automations --add '{"alias":"...","trigger":[],"action":[]}'
-uv run python tools/ha_cli.py edit automations "Name" --set mode=single icon=mdi:shield
+uv run python tools/ha_cli.py edit automations "Name" --set mode=single description="Arms the alarm at night"
 uv run python tools/ha_cli.py edit automations "Name" --remove
 
 # API Calls
@@ -329,7 +330,7 @@ uv run python tools/ha_cli.py reload
 | `make test-coverage` | Run pytest with an HTML coverage report |
 | `make status` | Show config/filesystem status and an entity-reference summary |
 | `make reload` | Reload HA config via API (no push) |
-| `make format-yaml` | Atomically format selected YAML files (`FILES='...'`) or the config tree |
+| `make format-yaml` | Atomically format selected YAML files (`FILES='...'`, with a backslash before a space in a path) or the config tree |
 | `make lint` | Run Ruff format check, Ruff lint, and mypy |
 | `make lint-fix` | Auto-fix Ruff format and lint issues (does not run mypy) |
 | `make backup-search PATTERN='text'` | Search all backups for a pattern |
@@ -358,6 +359,8 @@ uv run python tools/prune_backups.py --apply --min-keep 5   # defense-in-depth f
 
 Edit errors distinguish a missing target (`file not found`), an execution-time read failure (`could not read`), and invalid YAML (`could not parse`).
 
+`ruamel.yaml` cannot keep a comment in a few places. `ha_cli edit` (`could not write`) and `make format-yaml` (`file left unchanged`) then refuse the file instead of deleting the comment. Move the comment that the message names, for example from above `---` to below it, or to its own line above the key or list item, and run the command again.
+
 ```bash
 # List all automation aliases
 uv run python tools/ha_cli.py edit automations
@@ -369,7 +372,7 @@ uv run python tools/ha_cli.py edit automations "Turn on Alarm"
 uv run python tools/ha_cli.py edit automations --add '{"alias":"New Automation","trigger":[],"action":[]}'
 
 # Update fields on an existing automation
-uv run python tools/ha_cli.py edit automations "Turn on Alarm" --set mode=single icon=mdi:shield
+uv run python tools/ha_cli.py edit automations "Turn on Alarm" --set mode=single description="Arms the alarm at night"
 
 # Remove an automation
 uv run python tools/ha_cli.py edit automations "Old Automation" --remove
@@ -420,13 +423,15 @@ flowchart TB
     gate -->|"no"| block["🛑 push blocked — fix & re-validate"]
 ```
 
-> **Offline degradation:** When HA is unreachable, online validators degrade instead of failing — Service Refs falls back to a format-only regex check, Templates falls back to brace-balance checking, and Stale Sensors is skipped entirely (also auto-skipped in CI). File-backed validators return instantly on cache hits; live/time-sensitive validators are never cached. Failures are never cached and always re-run.
+> **Offline degradation:** When HA is unreachable, online validators degrade instead of failing — Service Refs falls back to a format-only regex check, Templates falls back to a Jinja syntax check, and Stale Sensors is skipped entirely (also auto-skipped in CI). File-backed validators return instantly on cache hits; live/time-sensitive validators are never cached. Failures are never cached and always re-run.
+>
+> **Frigate:** When `frigate/config.yml` exists, `make validate` also checks that it is YAML that Frigate can read. It does not find wrong Frigate option names; for those, Frigate has its own `--validate-config` command.
 
 ### 📝 1. YAML Syntax
 Validates YAML syntax with HA-specific tags (`!include`, `!secret`, `!input`), file encoding, and basic HA file structures.
 
 ### 🔗 2. Entity References
-Verifies all entity references exist in your HA instance. Checks device and area references, warns about disabled entities, extracts entities from Jinja2 templates, and recognizes config-defined entities.
+Verifies all entity references exist in your HA instance. Checks device and area references, warns about disabled entities, extracts entities from Jinja2 templates, and recognizes config-defined entities. In packages and included folders, an unknown entity is only a warning when a section that the check cannot read, such as `mqtt:` or `utility_meter:`, may define it.
 
 ### 🆔 3. Duplicate Automation IDs
 Detects duplicate `id` values across automations (which silently break triggering and UI editing) and warns about missing `id` fields.
@@ -435,19 +440,19 @@ Detects duplicate `id` values across automations (which silently break triggerin
 Checks every `service:`/`action:` target in automations and scripts. Malformed services (e.g. `light..turn_on`) fail; unknown services (e.g. `light.turn_onn`, or a dynamically-registered service whose integration is temporarily unloaded) warn. Queries the live HA API; degrades to a format-only check when offline.
 
 ### 🧪 5. Jinja2 Template Linting
-Renders every template string (`{{ }}` / `{% %}`) against HA's `/api/template` endpoint. Syntax errors and unknown filters fail; runtime-context variables yield warnings. Degrades to brace-balance check when offline.
+Renders every template string (`{{ }}` / `{% %}` / `{# #}`) against HA's `/api/template` endpoint. Syntax errors and unknown filters fail; runtime-context variables yield warnings. Degrades to a Jinja syntax check when offline.
 
 ### ⏳ 6. Stale Sensor Validation
-Queries the Home Assistant API for sensors stuck in stale states — common with battery-powered Zigbee devices that drop offline while reporting their last-known value. Detects staleness by comparing `last_updated`/`last_changed` timestamps against the current time with a configurable threshold. Default (`HA_STALE_FAIL=0`): passes with warnings. Set `HA_STALE_FAIL=1` or pass `--fail-on-stale` to fail on stale sensors. Automatically skipped in CI.
+Queries the Home Assistant API for sensors stuck in stale states — common with battery-powered Zigbee devices that drop offline while reporting their last-known value. Detects staleness by comparing `last_updated`/`last_changed` timestamps against the current time with a configurable threshold. Default (`HA_STALE_FAIL=0`): passes with warnings. Set `HA_STALE_FAIL=1` to fail on stale sensors, or run `uv run python tools/ha_cli.py stale-sensors --fail-on-stale` for this check alone. Automatically skipped in CI.
 
 Malformed timestamps are reported as diagnostics; unexpected timestamp-parser failures propagate for visibility.
 
 ### 🏛️ 7. Official HA Validation
-Uses Home Assistant's own `check_config`. **"Successful config (partial)"** is the normal local result — some integration packages can't install locally due to version pin differences, but this is expected and doesn't indicate a real config problem.
+Uses Home Assistant's own `check_config`. **"Successful config (partial)"** is the normal local result — some integration packages can't install locally due to version pin differences, but this is expected and doesn't indicate a real config problem. The check still fails if Home Assistant refuses part of your YAML, for example when it disables an automation with a mistyped option, although `check_config` exits with 0 in that case. An unknown trigger, condition, integration or platform name only gives a warning, because it looks the same as a custom integration that is missing locally. `make push` does not stop for these warnings, so run `make validate` and read them first: Home Assistant also disables an automation for a mistyped trigger name.
 
 ### ⚡ Validator Caching
 
-Eligible file-backed validators cache results in `config/.cache/validators/` keyed by the SHA256 of dependent-file content plus validator implementation source (including shared `ValidatorBase` behavior). Unchanged dependencies return cached results instantly; live/time-sensitive validators do not cache. Unreadable dependencies and malformed cache records are treated as cache misses.
+Eligible file-backed validators cache results in `config/.cache/validators/` keyed by the SHA256 of dependent-file content plus validator implementation source (all of `tools/validators/` and `tools/common.py`). Unchanged dependencies return cached results instantly; live/time-sensitive validators do not cache. Unreadable dependencies and malformed cache records are treated as cache misses.
 
 - **Automatic:** Caching is transparent — no action needed
 - **Force refresh:** `ha_cli validate --force` re-runs all validators
@@ -487,10 +492,10 @@ The [ha-mcp](https://github.com/homeassistant-ai/ha-mcp) add-on provides 88+ MCP
 **Setup:**
 1. Install the "Home Assistant MCP Server" add-on in Home Assistant
 2. Start it and copy the private MCP URL from add-on logs (format: `http://<ip>:9583/private_<token>`)
-3. Place the URL in `.ha-mcp-url` (or set `HA_MCP_URL` in `.env`)
+3. Place the URL in `.ha-mcp-url` and restart the AI client. `HA_MCP_URL` in `.env` is only a fallback for the bridge that Antigravity uses. But `setup-mac.sh` and `setup-windows.bat` copy a real address from `.env` over `.ha-mcp-url`, and delete the file if the variable is missing or invalid, so update `.env` too before you run them again.
 4. **Both OpenCode and Antigravity (`agy` / IDE) connect automatically:**
    - **OpenCode**: Reads `.ha-mcp-url` directly via `opencode.json`.
-   - **Antigravity**: Runs `tools/ha_mcp_bridge.py` via `.agents/mcp_config.json`, which dynamically reads `.ha-mcp-url` (or `.env`).
+   - **Antigravity**: Runs `tools/ha_mcp_bridge.py` via `.agents/mcp_config.json`, which reads `.ha-mcp-url` once when it starts (fallback: `HA_MCP_URL` in `.env`).
 
 ### 📋 Instruction Files
 
@@ -562,6 +567,19 @@ uv sync
 make lint        # Ruff formatting/lint plus mypy
 make lint-fix    # Auto-fix Ruff formatting/lint only
 ```
+
+### 🧹 After Updating an Older Checkout
+Earlier versions pulled more files and wrote more into changelogs. `make pull` neither updates nor deletes files that it now skips, so every `make backup` archives the old copies again. Clean up once:
+
+- **Files from `.storage/`:** This command lists the old copies by name; most of them hold login data. Delete them by hand. `backup` contains the password of your automatic backups, so save the [backup emergency kit](https://www.home-assistant.io/more-info/backup-emergency-kit/) first. Older archives in `backups/` can still contain these files.
+  ```bash
+  ls -d $(sed -n 's|^\.storage/|config/.storage/|p' .rsync-excludes-pull) 2>/dev/null
+  ```
+- **Home Assistant's cache:** Delete the old copy with `rm -rf config/.cache`. The validators create their own part again.
+- **Changelogs:** Old changelogs can contain the Zigbee network key, and pruning now carries their text over to the next kept snapshot. Rebuild them before the next `prune_backups.py --apply`. This also finds edits again that earlier pruning lost. Do it only once, because it removes the sections that pruning appends. The oldest changelog becomes a plain file list. The rebuild skips a changelog whose archive is gone, so delete that one by hand. It also fails for a damaged archive and for the archive after it, and leaves their old changelogs in place. After the rebuild, delete every changelog that `grep -l coordinator_backup.json backups/*.changelog` names. A key written directly in `zigbee2mqtt/configuration.yaml` can still appear in a rebuilt changelog.
+  ```bash
+  uv run python tools/generate_changelog.py --generate-all --force
+  ```
 
 ## 📄 License
 

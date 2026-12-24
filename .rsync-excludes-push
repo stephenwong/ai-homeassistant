@@ -14,12 +14,23 @@ custom_components/
 custom_icons/
 themes/
 
+# Copy of the Frigate config that make push uploads for Home Assistant's own backups
+/frigate_config.yml
+
+# Files that Home Assistant writes itself
+/.shopping_list.json
+/ip_bans.yaml
+/.HA_VERSION
+/zigbee.db*
+
 # Runtime/cache directories
+/.cache/
 .cloud/
 deps/
 tts/
 .uuid
 __pycache__/
+.cache/validators/
 
 # Zigbee2MQTT - push configuration.yaml but not runtime state (Z2M manages these)
 zigbee2mqtt/database.db
