@@ -3,14 +3,16 @@
   "lsp": {
     "ruff": {
       "command": ["uv", "run", "ruff", "server"],
-       "extensions": [".py"],
+      "extensions": [".py"],
       "env": { "UV_NO_SYNC": "1" }
     }
   },
   "mcp": {
-    "ha-mcp": {
-      "type": "remote",
-      "url": "{file:.ha-mcp-url}"
+    "servers": {
+      "ha-mcp": {
+        "type": "remote",
+        "url": "{file:.ha-mcp-url}"
+      }
     }
   }
 }
